@@ -541,6 +541,12 @@ class UpdateServiceRequestDistanceView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
+        if sr.payment_status in ('pending', 'authorized', 'captured', 'refunded') or sr.status in ('completed', 'cancelled'):
+            return Response(
+                {'detail': 'Cannot modify route or price after payment hold or completion.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         pickup_address = request.data.get('pickup_address')
         arrival_address = request.data.get('arrival_address')
 
@@ -553,39 +559,18 @@ class UpdateServiceRequestDistanceView(APIView):
         country_code = sr.country_code or request.user.current_country or 'AU'
         city = sr.city or request.user.city or ''
 
-        # Prefer coordinates from frontend autocomplete; fall back to geocoding
-        arrival_lat = request.data.get('arrival_lat')
-        arrival_lon = request.data.get('arrival_lon')
-        pickup_lat = request.data.get('pickup_lat')
-        pickup_lon = request.data.get('pickup_lon')
-
-        _plat, _plon = _validate_coords(pickup_lat, pickup_lon)
-        _alat, _alon = _validate_coords(arrival_lat, arrival_lon)
-
         if pickup_address and arrival_address:
+            vehicle_type = request.data.get('vehicle_type', 'regular')
+            if vehicle_type not in VEHICLE_TYPES:
+                return Response(
+                    {'detail': f'Invalid vehicle_type. Allowed values: {list(VEHICLE_TYPES)}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             try:
-                if _plat is not None and _alat is not None:
-                    # Both coordinates provided — skip geocoding entirely
-                    distance_data = calculate_distance_from_coords(
-                        _plat, _plon, _alat, _alon,
-                    )
-                elif _alat is not None:
-                    # Only destination coords — geocode the airport
-                    pickup_coords = get_coordinates_from_address(
-                        pickup_address, city or '', country_code
-                    )
-                    if pickup_coords:
-                        distance_data = calculate_distance_from_coords(
-                            pickup_coords[0], pickup_coords[1],
-                            _alat, _alon,
-                        )
-                    else:
-                        distance_data = None
-                else:
-                    distance_data = calculate_distance_between_addresses(
-                        pickup_address, city, country_code,
-                        arrival_address, city, country_code,
-                    )
+                distance_data = calculate_distance_between_addresses(
+                    pickup_address, city, country_code,
+                    arrival_address, city, country_code,
+                )
 
                 if distance_data:
                     sr.distance_km = distance_data['distance_km']
@@ -600,7 +585,6 @@ class UpdateServiceRequestDistanceView(APIView):
                         sr.arrival_longitude = distance_data['arrival_coords'][1]
 
                     # Price calculation
-                    vehicle_type = request.data.get('vehicle_type', 'regular')
                     per_km_rate = get_vehicle_rate(country_code, vehicle_type)
                     flag_drop = get_flag_drop(country_code)
                     min_fare = get_min_fare(country_code)
@@ -710,6 +694,17 @@ class ClaimServiceView(APIView):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
+                if not ServiceProviderProfile.objects.filter(
+                    user=user,
+                    service_type=sr.service_type,
+                    is_active=True,
+                    approval_status='approved',
+                ).exists():
+                    return Response(
+                        {'detail': 'You must be an approved provider for this service type.'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
                 sr.provider = user
                 sr.status = 'accepted'
                 sr.save()
@@ -811,39 +806,62 @@ class UpdateTripStatusView(APIView):
             'picked_up': 'in_progress',
             'completed': 'completed',
         }
+        if new_status not in STATUS_MAP and new_status not in ('in_progress', 'cancelled'):
+            return Response(
+                {'detail': 'Invalid trip status.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         mapped_status = STATUS_MAP.get(new_status, new_status)
 
-        try:
-            sr = ServiceRequest.objects.get(pk=pk)
-        except ServiceRequest.DoesNotExist:
-            return Response(
-                {'detail': 'Service request not found.'},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+        payout_transferred = None
+        with transaction.atomic():
+            try:
+                sr = ServiceRequest.objects.select_for_update().get(pk=pk)
+            except ServiceRequest.DoesNotExist:
+                return Response(
+                    {'detail': 'Service request not found.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
 
-        if sr.provider != request.user:
-            return Response(
-                {'detail': 'Only the assigned provider can update this trip.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            if sr.provider != request.user:
+                return Response(
+                    {'detail': 'Only the assigned provider can update this trip.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
-        sr.status = mapped_status
-        if notes:
-            sr.notes = f"{sr.notes}\n{notes}".strip() if sr.notes else notes
+            if sr.status in ('cancelled', 'completed'):
+                return Response(
+                    {'detail': f'Cannot update trip that is already {sr.status}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        # Payment completion & payout flow (Scenarios A & C)
-        if mapped_status == 'completed' and sr.payment_id and sr.payment_status in ('authorized', 'held', 'pending'):
-            from utils.payment_client import payment_client
-            final_amount = float(request.data.get('final_amount') or sr.price or 0.0)
-            if final_amount > 0:
-                # 15% platform commission deduction
-                platform_fee = round(final_amount * 0.15, 2)
-                provider_payout = round(final_amount - platform_fee, 2)
-                try:
-                    payment_client.capture_payment(
-                        payment_id=sr.payment_id,
-                        amount=final_amount,
-                    )
+            sr.status = mapped_status
+            if notes:
+                sr.notes = f"{sr.notes}\n{notes}".strip() if sr.notes else notes
+
+            # Payment completion & payout flow (Scenarios A & C)
+            if mapped_status == 'completed' and sr.payment_id and sr.payment_status in ('authorized', 'held'):
+                from decimal import Decimal, ROUND_HALF_UP
+                from utils.payment_client import payment_client
+                server_amount = sr.total_price() if callable(getattr(sr, 'total_price', None)) else getattr(sr, 'price', None)
+                raw_amount = server_amount or sr.price or Decimal("0.00")
+                final_amount = Decimal(str(raw_amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if final_amount > Decimal("0.00"):
+                    # 15% platform commission deduction
+                    platform_fee = (final_amount * Decimal("0.15")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    provider_payout = final_amount - platform_fee
+                    try:
+                        payment_client.capture_payment(
+                            payment_id=sr.payment_id,
+                            amount=final_amount,
+                        )
+                    except Exception as exc:
+                        logger.error("Payment capture failed for ServiceRequest %s: %s", sr.id, exc)
+                        return Response(
+                            {'detail': 'Payment capture failed. Trip was not marked completed.'},
+                            status=status.HTTP_502_BAD_GATEWAY,
+                        )
+
                     sr.payment_status = 'captured'
                     sr.platform_fee = platform_fee
                     sr.provider_payout = provider_payout
@@ -856,39 +874,49 @@ class UpdateTripStatusView(APIView):
                     if provider_profile and provider_profile.stripe_account_id:
                         group_name = sr.transfer_group or f"sr_{sr.id}"
                         sr.transfer_group = group_name
-                        payment_client.transfer_funds(
-                            destination_account=provider_profile.stripe_account_id,
-                            amount=provider_payout,
-                            currency=sr.currency or 'USD',
-                            source_payment_id=sr.payment_id,
-                            transfer_group=group_name,
-                            metadata={
-                                'service_request_id': str(sr.id),
-                                'provider_id': str(sr.provider.id),
-                                'service_type': sr.service_type,
-                            }
-                        )
+                        try:
+                            payment_client.transfer_funds(
+                                destination_account=provider_profile.stripe_account_id,
+                                amount=provider_payout,
+                                currency=sr.currency or 'USD',
+                                source_payment_id=sr.payment_id,
+                                transfer_group=group_name,
+                                metadata={
+                                    'service_request_id': str(sr.id),
+                                    'provider_id': str(sr.provider.id),
+                                    'service_type': sr.service_type,
+                                }
+                            )
+                            payout_transferred = True
+                        except Exception as exc:
+                            payout_transferred = False
+                            logger.error("Provider transfer failed after capture for ServiceRequest %s: %s", sr.id, exc)
+
+            elif mapped_status == 'cancelled' and sr.payment_id and sr.payment_status in ('authorized', 'held'):
+                from utils.payment_client import payment_client
+                try:
+                    payment_client.release_hold(sr.payment_id)
+                    sr.payment_status = 'released'
                 except Exception as exc:
-                    logger.error("Payment capture or transfer failed for ServiceRequest %s: %s", sr.id, exc)
+                    logger.error("Hold release failed on cancellation for ServiceRequest %s: %s", sr.id, exc)
+                    return Response(
+                        {'detail': 'Failed to release payment hold. Trip was not cancelled.'},
+                        status=status.HTTP_502_BAD_GATEWAY,
+                    )
 
-        elif mapped_status == 'cancelled' and sr.payment_id and sr.payment_status in ('authorized', 'held'):
-            from utils.payment_client import payment_client
-            try:
-                payment_client.release_hold(sr.payment_id)
-                sr.payment_status = 'released'
-            except Exception as exc:
-                logger.error("Hold release failed on cancellation for ServiceRequest %s: %s", sr.id, exc)
+            sr.save()
 
-        sr.save()
-
-        return Response({
+        resp_data = {
             'service_id': sr.id,
             'status': sr.status,
             'payment_status': sr.payment_status,
             'platform_fee': float(sr.platform_fee) if sr.platform_fee else 0.0,
             'provider_payout': float(sr.provider_payout) if sr.provider_payout else 0.0,
             'message': f'Trip status updated to {mapped_status}',
-        }, status=status.HTTP_200_OK)
+        }
+        if payout_transferred is not None:
+            resp_data['payout_transferred'] = payout_transferred
+        return Response(resp_data, status=status.HTTP_200_OK)
 
 
 class InspectionReportUploadView(APIView):
@@ -1021,9 +1049,9 @@ class ConfirmVehicleView(APIView):
 
     def patch(self, request, pk):
         vehicle_type = request.data.get('vehicle_type')
-        if not vehicle_type:
+        if not vehicle_type or vehicle_type not in VEHICLE_TYPES:
             return Response(
-                {'detail': 'vehicle_type is required.'},
+                {'detail': f'Invalid vehicle_type. Allowed values: {list(VEHICLE_TYPES)}.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -1035,19 +1063,25 @@ class ConfirmVehicleView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
+        if sr.payment_status in ('pending', 'authorized', 'captured', 'refunded') or sr.status in ('completed', 'cancelled'):
+            return Response(
+                {'detail': 'Cannot change vehicle or price after payment hold or completion.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         country_code = sr.country_code or request.user.current_country or 'AU'
         per_km_rate = get_vehicle_rate(country_code, vehicle_type)
         flag_drop = get_flag_drop(country_code)
         min_fare = get_min_fare(country_code)
         currency = django_settings.COUNTRY_CURRENCY_MAP.get(country_code, 'USD')
 
-        if sr.price and sr.price > 0:
-            total = float(sr.price)
-        elif sr.distance_km:
+        if sr.distance_km:
             total, distance_charge, flag_drop_fee = calculate_price_based_on_distance(
                 per_km_rate, float(sr.distance_km),
                 flag_drop_fee=flag_drop, min_fare=min_fare,
             )
+        elif sr.price and sr.price > 0:
+            total = float(sr.price)
         else:
             total = float(min_fare) if min_fare > 0 else float(flag_drop)
 
@@ -1679,56 +1713,73 @@ class ServiceRequestPaymentHoldView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
-        sr = get_object_or_404(ServiceRequest, pk=pk)
-        requester = getattr(sr, 'requester', getattr(sr, 'user', None))
-        if requester != request.user and not request.user.is_staff:
-            return Response({'detail': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+        with transaction.atomic():
+            sr = get_object_or_404(ServiceRequest.objects.select_for_update(), pk=pk)
+            requester = getattr(sr, 'requester', getattr(sr, 'user', None))
+            if requester != request.user and not request.user.is_staff:
+                return Response({'detail': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
-        payment_method_id = request.data.get('payment_method_id')
-        amount = request.data.get('amount') or getattr(sr, 'price', None) or getattr(sr, 'estimated_price', None) or 0
-        currency = getattr(sr, 'currency', 'USD') or 'USD'
+            if sr.status == 'completed' or sr.payment_status == 'captured':
+                return Response({'detail': 'Cannot place a hold on a completed or captured service request.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        from utils.payment_client import payment_client
-        try:
-            pay_resp = payment_client.create_payment(
-                user_id=request.user.id,
-                amount=float(amount),
-                currency=currency,
-                purpose=f"service_hold_{sr.service_type}",
-                resource_type='service_request',
-                resource_id=str(sr.id),
-                idempotency_key=f"hold_{sr.id}_{int(timezone.now().timestamp())}",
-                metadata={
-                    'service_request_id': str(sr.id),
-                    'service_type': sr.service_type,
-                },
-            )
-            payment_id = pay_resp.get('id')
-            client_secret = pay_resp.get('client_secret')
+            if sr.status == 'cancelled':
+                return Response({'detail': 'Cannot place a hold on a cancelled service request.'}, status=status.HTTP_400_BAD_REQUEST)
+            if sr.payment_status in ('authorized', 'captured'):
+                return Response({'detail': f'Payment is already {sr.payment_status}.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            hold_resp = payment_client.create_hold(
-                payment_id=payment_id,
-                payment_method_id=payment_method_id,
-                customer_id=getattr(request.user, 'stripe_customer_id', getattr(request.user, 'customer_id', None)),
-                transfer_group=f"service_request_{sr.id}",
-            )
+            payment_method_id = request.data.get('payment_method_id')
+            server_amount = sr.total_price() if callable(getattr(sr, 'total_price', None)) else getattr(sr, 'price', None)
+            amount = server_amount or getattr(sr, 'price', None) or 0
+            if not amount or float(amount) <= 0:
+                return Response({'detail': 'Service request does not have a valid server-side price.'}, status=status.HTTP_400_BAD_REQUEST)
+            currency = getattr(sr, 'currency', 'USD') or 'USD'
+            group_name = sr.transfer_group or f"sr_{sr.id}"
 
-            sr.payment_id = payment_id or ''
-            sr.payment_status = 'authorized'
-            sr.save()
+            from decimal import Decimal, ROUND_HALF_UP
+            from utils.payment_client import payment_client
+            amount_dec = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            try:
+                pay_resp = payment_client.create_payment(
+                    user_id=request.user.id,
+                    amount=amount_dec,
+                    currency=currency,
+                    purpose=f"service_hold_{sr.service_type}",
+                    resource_type='service_request',
+                    resource_id=str(sr.id),
+                    idempotency_key=f"hold_{sr.id}_{payment_method_id or 'default'}",
+                    metadata={
+                        'service_request_id': str(sr.id),
+                        'service_type': sr.service_type,
+                    },
+                )
+                payment_id = pay_resp.get('id')
 
-            return Response({
-                'status': 'authorized',
-                'payment_id': payment_id,
-                'client_secret': client_secret,
-                'hold_id': hold_resp.get('hold_id') or payment_id,
-                'amount': float(amount),
-                'currency': currency,
-                'message': 'Pre-authorization hold placed successfully.',
-            }, status=status.HTTP_200_OK)
-        except Exception as exc:
-            logger.error("Failed to authorize hold for ServiceRequest %s: %s", sr.id, exc)
-            return Response({'detail': "Payment could not be processed. Please check your card details or try another card."}, status=status.HTTP_502_BAD_GATEWAY)
+                hold_resp = payment_client.create_hold(
+                    payment_id=payment_id,
+                    payment_method_id=payment_method_id,
+                    customer_id=getattr(request.user, 'stripe_customer_id', getattr(request.user, 'customer_id', None)),
+                    transfer_group=group_name,
+                )
+                client_secret = hold_resp.get('client_secret')
+                hold_status = hold_resp.get('status')
+
+                sr.payment_id = payment_id or ''
+                sr.transfer_group = group_name
+                sr.payment_status = 'authorized' if hold_status == 'success' else 'pending'
+                sr.save()
+
+                return Response({
+                    'status': sr.payment_status,
+                    'payment_id': payment_id,
+                    'client_secret': client_secret,
+                    'hold_id': hold_resp.get('hold_id') or payment_id,
+                    'amount': float(amount),
+                    'currency': currency,
+                    'message': 'Pre-authorization hold placed successfully.' if sr.payment_status == 'authorized' else 'Authorization requires confirmation.',
+                }, status=status.HTTP_200_OK)
+            except Exception as exc:
+                logger.error("Failed to authorize hold for ServiceRequest %s: %s", sr.id, exc)
+                return Response({'detail': "Payment could not be processed. Please check your card details or try another card."}, status=status.HTTP_502_BAD_GATEWAY)
 
 
 class CancelServiceRequestView(APIView):
@@ -1739,23 +1790,31 @@ class CancelServiceRequestView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
-        sr = get_object_or_404(ServiceRequest, pk=pk)
-        requester = getattr(sr, 'requester', getattr(sr, 'user', None))
-        if requester != request.user and not request.user.is_staff:
-            return Response({'detail': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+        with transaction.atomic():
+            sr = get_object_or_404(ServiceRequest.objects.select_for_update(), pk=pk)
+            requester = getattr(sr, 'requester', getattr(sr, 'user', None))
+            if requester != request.user and not request.user.is_staff:
+                return Response({'detail': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
-        reason = request.data.get('reason', 'Customer requested cancellation')
-        from utils.payment_client import payment_client
+            if sr.status == 'completed' or sr.payment_status == 'captured':
+                return Response({'detail': 'Completed service requests cannot be cancelled.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        if sr.payment_id and getattr(sr, 'payment_status', '') in ('authorized', 'unpaid', 'pending'):
-            try:
-                payment_client.release_hold(payment_id=sr.payment_id, reason=reason)
-                sr.payment_status = 'released'
-            except Exception as exc:
-                logger.error("Failed to release hold during cancellation of ServiceRequest %s: %s", sr.id, exc)
+            reason = request.data.get('reason', 'Customer requested cancellation')
+            from utils.payment_client import payment_client
 
-        sr.status = 'cancelled'
-        sr.save()
+            if sr.payment_id and getattr(sr, 'payment_status', '') in ('authorized', 'held', 'unpaid', 'pending'):
+                try:
+                    payment_client.release_hold(payment_id=sr.payment_id, reason=reason)
+                    sr.payment_status = 'released'
+                except Exception as exc:
+                    logger.error("Failed to release hold during cancellation of ServiceRequest %s: %s", sr.id, exc)
+                    return Response(
+                        {'detail': 'Could not release payment authorization hold. Service request was not cancelled.'},
+                        status=status.HTTP_502_BAD_GATEWAY,
+                    )
+
+            sr.status = 'cancelled'
+            sr.save()
         return Response({
             'status': 'cancelled',
             'payment_status': getattr(sr, 'payment_status', 'released'),
@@ -1781,7 +1840,7 @@ class ProviderStripeConnectOnboardingView(APIView):
             if not profile.stripe_account_id:
                 acc_resp = payment_client.create_connected_account(
                     email=request.user.email,
-                    country=getattr(profile, 'country_code', 'US') or 'US',
+                    country=getattr(profile, 'country_code', 'AU') or 'AU',
                     business_type='individual',
                     metadata={
                         'profile_id': str(profile.id),
@@ -1792,8 +1851,9 @@ class ProviderStripeConnectOnboardingView(APIView):
                 profile.stripe_account_id = acc_resp.get('account_id')
                 profile.save(update_fields=['stripe_account_id'])
 
-            refresh_url = request.data.get('refresh_url') or f"{django_settings.FRONTEND_URL.rstrip('/')}/dashboard/payouts?connect=refresh"
-            return_url = request.data.get('return_url') or f"{django_settings.FRONTEND_URL.rstrip('/')}/dashboard/payouts?connect=return"
+            from utils.payment_client import safe_frontend_redirect_url
+            refresh_url = safe_frontend_redirect_url(request.data.get('refresh_url'), "/dashboard/payouts?connect=refresh")
+            return_url = safe_frontend_redirect_url(request.data.get('return_url'), "/dashboard/payouts?connect=return")
 
             link_resp = payment_client.create_account_link(
                 account_id=profile.stripe_account_id,

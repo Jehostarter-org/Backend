@@ -1,10 +1,30 @@
 import logging
 from decimal import Decimal
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 import requests
 from django.conf import settings
 
 logger = logging.getLogger("backend.payment_client")
+
+
+def safe_frontend_redirect_url(raw_url: Optional[str], fallback_path: str) -> str:
+    """
+    Validate a client-supplied redirect URL against FRONTEND_URL's (scheme, netloc).
+    Falls back to FRONTEND_URL + fallback_path when invalid or external.
+    """
+    frontend_base = getattr(settings, "FRONTEND_URL", "http://localhost:3000").rstrip("/")
+    default_url = f"{frontend_base}/{fallback_path.lstrip('/')}"
+    if not raw_url or not isinstance(raw_url, str):
+        return default_url
+    parsed_base = urlparse(frontend_base)
+    parsed_target = urlparse(raw_url)
+    if (
+        parsed_target.scheme in ("http", "https")
+        and (parsed_target.scheme, parsed_target.netloc) == (parsed_base.scheme, parsed_base.netloc)
+    ):
+        return raw_url
+    return default_url
 
 
 class PaymentClientError(Exception):
@@ -26,7 +46,7 @@ class PaymentServiceClient:
         self,
         base_url: Optional[str] = None,
         token: Optional[str] = None,
-        timeout: float = 10.0,
+        timeout: Optional[float] = None,
     ):
         self.base_url = (
             base_url
@@ -37,7 +57,12 @@ class PaymentServiceClient:
             or getattr(settings, "PAYMENT_SERVICE_TOKEN", None)
             or getattr(settings, "INTERNAL_SERVICE_SECRET", "")
         )
-        self.timeout = timeout
+        # Stripe calls made by the payment service can take a while (especially from
+        # Docker on a slow link), so allow 30s by default; override with PAYMENT_SERVICE_TIMEOUT.
+        self.timeout = float(
+            timeout if timeout is not None
+            else getattr(settings, "PAYMENT_SERVICE_TIMEOUT", 30.0)
+        )
 
     @property
     def _headers(self) -> Dict[str, str]:
@@ -45,6 +70,24 @@ class PaymentServiceClient:
             "Content-Type": "application/json",
             "X-Service-Token": self.token,
         }
+
+    @staticmethod
+    def _parse_json_response(res: requests.Response, context: str) -> Dict[str, Any]:
+        try:
+            data = res.json()
+        except Exception as e:
+            raise PaymentClientError(
+                f"Payment service returned invalid JSON for {context}: {e}",
+                status_code=res.status_code,
+                response_data=res.text,
+            ) from e
+        if not isinstance(data, dict):
+            raise PaymentClientError(
+                f"Payment service returned unexpected JSON type for {context}",
+                status_code=res.status_code,
+                response_data=data,
+            )
+        return data
 
     def create_payment(
         self,
@@ -63,7 +106,7 @@ class PaymentServiceClient:
         url = f"{self.base_url}/payments/"
         payload = {
             "user_id": str(user_id),
-            "amount": float(amount) if isinstance(amount, (Decimal, int, float)) else amount,
+            "amount": str(amount) if isinstance(amount, Decimal) else amount,
             "currency": str(currency).upper(),
             "purpose": str(purpose),
             "resource_type": str(resource_type),
@@ -96,7 +139,7 @@ class PaymentServiceClient:
                 response_data=detail,
             )
 
-        return response.json()
+        return self._parse_json_response(response, "response")
 
     def initiate_payment(
         self,
@@ -142,7 +185,7 @@ class PaymentServiceClient:
                 response_data=detail,
             )
 
-        return response.json()
+        return self._parse_json_response(response, "response")
 
     def get_payment(self, payment_id: str) -> Dict[str, Any]:
         """
@@ -169,7 +212,7 @@ class PaymentServiceClient:
                 response_data=detail,
             )
 
-        return response.json()
+        return self._parse_json_response(response, "response")
 
     def sync_payment(self, payment_id: str) -> Dict[str, Any]:
         """
@@ -196,7 +239,7 @@ class PaymentServiceClient:
                 response_data=detail,
             )
 
-        return response.json()
+        return self._parse_json_response(response, "response")
 
     def create_hold(
         self,
@@ -219,9 +262,12 @@ class PaymentServiceClient:
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service hold error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
     def capture_payment(
         self,
@@ -234,15 +280,18 @@ class PaymentServiceClient:
         val = amount_to_capture if amount_to_capture is not None else amount
         payload = {}
         if val is not None:
-            payload["amount_to_capture"] = float(val) if isinstance(val, (Decimal, int, float)) else val
+            payload["amount_to_capture"] = str(val) if isinstance(val, Decimal) else val
         try:
             res = requests.post(url, json=payload, headers=self._headers, timeout=self.timeout)
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service capture error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
     def release_hold(
         self,
@@ -257,9 +306,12 @@ class PaymentServiceClient:
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service release error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
     def transfer_funds(
         self,
@@ -278,7 +330,7 @@ class PaymentServiceClient:
             raise PaymentClientError("destination_account_id is required", status_code=400)
         payload = {
             "destination_account_id": dest,
-            "amount": float(amount) if isinstance(amount, (Decimal, int, float)) else amount,
+            "amount": str(amount) if isinstance(amount, Decimal) else amount,
             "currency": str(currency).upper(),
             "source_payment_id": source_payment_id,
             "transfer_group": transfer_group,
@@ -289,9 +341,12 @@ class PaymentServiceClient:
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service transfer error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
     def create_setup_intent(
         self,
@@ -311,9 +366,12 @@ class PaymentServiceClient:
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service SetupIntent error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
     def create_connected_account(
         self,
@@ -337,9 +395,12 @@ class PaymentServiceClient:
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service connect account error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
     def create_account_link(
         self,
@@ -359,9 +420,12 @@ class PaymentServiceClient:
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service account link error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
     def get_connected_account(
         self,
@@ -374,9 +438,12 @@ class PaymentServiceClient:
         except requests.RequestException as e:
             raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
         if not res.ok:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
             raise PaymentClientError(f"Payment service get connect account error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
-        return res.json()
+        return self._parse_json_response(res, "response")
 
 
 # Default singleton instance for usage across monolith applications

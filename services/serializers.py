@@ -94,7 +94,8 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
             'driver_details', 'review',
         ]
         read_only_fields = [
-            'id', 'requester', 'provider', 'created_at', 'updated_at',
+            'id', 'requester', 'provider', 'status', 'price', 'currency',
+            'created_at', 'updated_at',
             'distance_km', 'estimated_duration_min',
             'distance_price_multiplier', 'original_base_price',
             'distance_calculation_method',
