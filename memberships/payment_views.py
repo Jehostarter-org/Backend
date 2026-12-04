@@ -1,7 +1,10 @@
 import logging
 from datetime import timedelta
 from decimal import Decimal
+from urllib.parse import urlparse
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.response import Response
@@ -9,7 +12,7 @@ from rest_framework.views import APIView
 
 from .models import MembershipPlan, UserMembership
 from .serializers import UserMembershipSerializer
-from utils.payment_client import PaymentServiceClient, PaymentClientError
+from utils.payment_client import PaymentServiceClient, PaymentClientError, safe_frontend_redirect_url
 
 logger = logging.getLogger("backend.payments")
 
@@ -25,6 +28,11 @@ class InitializePaymentView(APIView):
         user = request.user
         data = request.data
         plan_name = data.get("plan", "gold")
+        if plan_name not in ("silver", "gold"):
+            return Response(
+                {"detail": "Invalid plan. Allowed plans are 'silver' and 'gold'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         country = user.current_country or "AU"
 
         currency = getattr(settings, 'COUNTRY_CURRENCY_MAP', {}).get(country, 'USD')
@@ -60,7 +68,7 @@ class InitializePaymentView(APIView):
         # and trusting a client-supplied redirect is unsafe, so always build it from FRONTEND_URL.
         callback_url = f"{frontend_base}/customer-details/payment/verify"
         success_url = f"{callback_url}?reference={{CHECKOUT_SESSION_ID}}&session_id={{CHECKOUT_SESSION_ID}}"
-        cancel_url = data.get("cancel_url") or f"{frontend_base}/customer-details/packages"
+        cancel_url = safe_frontend_redirect_url(data.get("cancel_url"), "/customer-details/packages")
 
         idempotency_key = f"init_{plan_name}_{user.id}_{int(timezone.now().timestamp())}"
 
@@ -127,12 +135,12 @@ class VerifyPaymentStatusView(APIView):
     """
     permission_classes = [permissions.IsAuthenticated]
 
-    def get(self, request, reference):
+    def get(self, request, reference, expected_plan=None):
         user = request.user
 
-        # 1. Check if user already has active membership with this reference or active gold
-        active_mem = user.memberships.filter(is_active=True).first()
-        if active_mem and (active_mem.payment_reference == reference or active_mem.plan == "gold"):
+        # 1. Check if user already has active membership with this exact reference
+        active_mem = user.memberships.filter(is_active=True, payment_reference=reference).first()
+        if active_mem:
             return Response(
                 {
                     "status": "success",
@@ -147,11 +155,52 @@ class VerifyPaymentStatusView(APIView):
         client = PaymentServiceClient()
         try:
             payment_info = client.get_payment(reference)
-            payment_status = payment_info.get("status")
+        except Exception as e:
+            logger.warning(f"Error checking payment {reference} with microservice: {e}")
+            return Response(
+                {"status": "failed", "detail": "Payment verification failed or pending."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-            if payment_status == "paid":
-                # Ensure local membership is created/activated
-                plan_name = payment_info.get("resource_id", "gold")
+        if str(payment_info.get("user_id")) != str(user.id) or payment_info.get("resource_type") != "membership":
+            return Response(
+                {"status": "failed", "detail": "Payment does not belong to the authenticated user."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        plan_name = payment_info.get("resource_id", "gold")
+        if expected_plan and plan_name != expected_plan:
+            return Response(
+                {"status": "failed", "detail": f"Payment is not for the {expected_plan} plan."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment_status = payment_info.get("status")
+        canonical_ref = payment_info.get("id") or reference
+
+        if payment_status == "paid":
+            User = get_user_model()
+            with transaction.atomic():
+                User.objects.select_for_update().get(pk=user.pk)
+                existing_claim = UserMembership.objects.filter(
+                    payment_reference__in=[reference, canonical_ref]
+                ).first()
+                if existing_claim:
+                    if existing_claim.user_id == user.id and existing_claim.is_active:
+                        return Response(
+                            {
+                                "status": "success",
+                                "reference": reference,
+                                "membership": UserMembershipSerializer(existing_claim).data,
+                                "message": "Payment verified and membership active.",
+                            },
+                            status=status.HTTP_200_OK,
+                        )
+                    return Response(
+                        {"status": "failed", "detail": "Payment reference has already been claimed."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
                 country = user.current_country or "AU"
                 plan = MembershipPlan.objects.filter(plan=plan_name, country_code=country).first()
                 if not plan:
@@ -166,46 +215,29 @@ class VerifyPaymentStatusView(APIView):
                     started_at=timezone.now(),
                     expires_at=timezone.now() + timedelta(days=duration),
                     is_active=True,
-                    payment_reference=reference,
+                    payment_reference=canonical_ref,
                     payment_gateway=payment_info.get("provider", "stripe"),
                     amount_paid=Decimal(str(payment_info.get("amount", plan.price if plan else 0))),
                     currency_paid=payment_info.get("currency", "USD"),
                 )
 
-                return Response(
-                    {
-                        "status": "success",
-                        "reference": reference,
-                        "membership": UserMembershipSerializer(new_membership).data,
-                    },
-                    status=status.HTTP_200_OK,
-                )
-
             return Response(
                 {
-                    "status": payment_status or "pending",
+                    "status": "success",
                     "reference": reference,
-                    "message": f"Payment is {payment_status}",
+                    "membership": UserMembershipSerializer(new_membership).data,
                 },
                 status=status.HTTP_200_OK,
             )
 
-        except Exception as e:
-            logger.warning(f"Error checking payment {reference} with microservice: {e}")
-            # If webhook already activated it in the background:
-            if active_mem:
-                return Response(
-                    {
-                        "status": "success",
-                        "reference": reference,
-                        "membership": UserMembershipSerializer(active_mem).data,
-                    },
-                    status=status.HTTP_200_OK,
-                )
-            return Response(
-                {"status": "failed", "detail": "Payment verification failed or pending."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        return Response(
+            {
+                "status": payment_status or "pending",
+                "reference": reference,
+                "message": f"Payment is {payment_status}",
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class VerifyGoldPlanPaymentView(APIView):
@@ -220,7 +252,7 @@ class VerifyGoldPlanPaymentView(APIView):
 
         if reference:
             view = VerifyPaymentStatusView()
-            return view.get(request, reference)
+            return view.get(request, reference, expected_plan="gold")
 
         active = user.memberships.filter(is_active=True, plan="gold").first()
         if active:

@@ -71,7 +71,7 @@ class TestPaymentServiceClient:
             res = client.capture_payment(payment_id="pay_1", amount=Decimal("120.00"))
             assert res["status"] == "captured"
             payload = mock_post.call_args[1]["json"]
-            assert payload["amount_to_capture"] == 120.0
+            assert payload["amount_to_capture"] == "120.00"
 
     def test_release_hold(self):
         client = PaymentServiceClient(base_url="http://testserver:8001", token="secret123")
@@ -98,7 +98,7 @@ class TestPaymentServiceClient:
             assert res["status"] == "paid"
             payload = mock_post.call_args[1]["json"]
             assert payload["destination_account_id"] == "acct_driver123"
-            assert payload["amount"] == 85.0
+            assert payload["amount"] == "85.00"
 
     def test_create_setup_intent(self):
         client = PaymentServiceClient(base_url="http://testserver:8001", token="secret123")
@@ -153,12 +153,14 @@ class TestScenarioA_ChaperoneEscort:
             requester=user,
             service_type="chaperone",
             price=Decimal("120.00"),
+            total_price=Decimal("120.00"),
             currency="USD",
             payment_id="",
             payment_status="unpaid",
         )
 
-        with patch("services.views.get_object_or_404", return_value=service_request), \
+        with patch("services.views.transaction.atomic"), \
+             patch("services.views.get_object_or_404", return_value=service_request), \
              patch("utils.payment_client.payment_client.create_payment") as mock_create_pay, \
              patch("utils.payment_client.payment_client.create_hold") as mock_create_hold:
             
@@ -169,7 +171,8 @@ class TestScenarioA_ChaperoneEscort:
             }
             mock_create_hold.return_value = {
                 "hold_id": "pay_hold_123",
-                "status": "authorized",
+                "client_secret": "pi_secret_abc",
+                "status": "success",
             }
 
             view = ServiceRequestPaymentHoldView.as_view()
@@ -194,6 +197,7 @@ class TestScenarioA_ChaperoneEscort:
             service_type="chaperone",
             provider=provider_user,
             price=Decimal("120.00"),
+            total_price=Decimal("120.00"),
             currency="USD",
             payment_id="pay_hold_123",
             payment_status="authorized",
@@ -202,18 +206,18 @@ class TestScenarioA_ChaperoneEscort:
             provider_payout=None,
         )
 
-        with patch("services.views.get_object_or_404", return_value=service_request), \
+        with patch("services.views.transaction.atomic"), \
+             patch("services.views.ServiceRequest.objects.select_for_update") as mock_sr_qs, \
              patch("services.views.ServiceProviderProfile.objects.filter") as mock_prof_filter, \
              patch("utils.payment_client.payment_client.capture_payment") as mock_capture, \
              patch("utils.payment_client.payment_client.transfer_funds") as mock_transfer:
-            
+            mock_sr_qs.return_value.get.return_value = service_request
             mock_prof_filter.return_value.first.return_value = provider_profile
             mock_capture.return_value = {"id": "pay_hold_123", "status": "captured"}
             mock_transfer.return_value = {"id": "tr_chap_1", "status": "paid"}
 
             view = UpdateTripStatusView.as_view()
-            # Final price is $120.00. 15% platform fee = $18.00. Provider payout = $102.00
-            req = factory.post("/api/services/101/trip-status/", {"status": "completed", "final_price": "120.00"}, format="json")
+            req = factory.patch("/api/services/101/trip-status/", {"status": "completed"}, format="json")
             force_authenticate(req, user=provider_user)
             response = view(req, pk=101)
 
@@ -221,7 +225,7 @@ class TestScenarioA_ChaperoneEscort:
             assert response.data["status"] == "completed"
 
             # Check capture_payment call
-            mock_capture.assert_called_once_with(payment_id="pay_hold_123", amount_to_capture=Decimal("120.00"))
+            mock_capture.assert_called_once_with(payment_id="pay_hold_123", amount=Decimal("120.00"))
             
             # Check transfer_funds call: 85% net to chaperone
             mock_transfer.assert_called_once()
@@ -229,10 +233,10 @@ class TestScenarioA_ChaperoneEscort:
             assert tr_call["destination_account"] == "acct_chaperone99"
             assert tr_call["amount"] == Decimal("102.00")
             assert tr_call["currency"] == "USD"
-            assert tr_call["transfer_group"] == "service_request_101"
+            assert tr_call["transfer_group"] == "sr_101"
 
             # Check model updates
-            assert service_request.payment_status == "completed"
+            assert service_request.payment_status == "captured"
             assert service_request.platform_fee == Decimal("18.00")
             assert service_request.provider_payout == Decimal("102.00")
             service_request.save.assert_called()
@@ -250,7 +254,8 @@ class TestScenarioA_ChaperoneEscort:
             payment_status="authorized",
         )
 
-        with patch("services.views.get_object_or_404", return_value=service_request), \
+        with patch("services.views.transaction.atomic"), \
+             patch("services.views.get_object_or_404", return_value=service_request), \
              patch("utils.payment_client.payment_client.release_hold") as mock_release:
             
             mock_release.return_value = {"id": "pay_hold_123", "status": "released"}
@@ -334,9 +339,10 @@ class TestScenarioB_ShopInstallments:
     def test_attach_payment_method_to_order(self):
         factory = APIRequestFactory()
         buyer_user = MagicMock(is_authenticated=True, email="buyer@shop.com")
-        order_mock = MagicMock(id=501, buyer=buyer_user, stripe_payment_method_id="", stripe_customer_id="")
+        order_mock = MagicMock(id=501, buyer=buyer_user, status="pending", stripe_payment_method_id="", stripe_customer_id="")
 
-        with patch("shops.views.get_object_or_404", return_value=order_mock):
+        with patch("shops.views.transaction.atomic"), \
+             patch("shops.views.get_object_or_404", return_value=order_mock):
             view = AttachOrderPaymentMethodView.as_view()
             req = factory.post("/api/shops/orders/501/payment-method/", {"payment_method_id": "pm_saved_card_99"}, format="json")
             force_authenticate(req, user=buyer_user)
@@ -368,15 +374,22 @@ class TestScenarioB_ShopInstallments:
         )
         order_mock.installments.filter.return_value.first.return_value = inst1
 
-        with patch("shops.views.get_object_or_404", return_value=order_mock), \
+        order_mock.installments.select_for_update.return_value.filter.return_value.first.return_value = inst1
+
+        with patch("shops.views.transaction.atomic"), \
+             patch("shops.views.get_object_or_404", return_value=order_mock), \
              patch("utils.payment_client.payment_client.create_payment") as mock_pay, \
+             patch("utils.payment_client.payment_client.create_hold") as mock_hold, \
+             patch("utils.payment_client.payment_client.capture_payment") as mock_cap, \
              patch("utils.payment_client.payment_client.transfer_funds") as mock_transfer:
 
             # Charging installment #1 off-session
             mock_pay.return_value = {
                 "id": "pay_inst_1",
-                "status": "succeeded",
+                "status": "pending",
             }
+            mock_hold.return_value = {"hold_id": "pi_inst_1", "status": "success"}
+            mock_cap.return_value = {"capture_id": "pi_inst_1", "status": "success"}
             # Transferring 90% net ($225.00) to seller
             mock_transfer.return_value = {
                 "id": "tr_seller_inst1",
@@ -397,14 +410,16 @@ class TestScenarioB_ShopInstallments:
             # Verify installment 1 charge
             mock_pay.assert_called_once()
             charge_kwargs = mock_pay.call_args[1]
-            assert charge_kwargs["amount"] == 250.0
-            assert charge_kwargs["payment_method_id"] == "pm_saved_card_99"
+            assert charge_kwargs["amount"] == Decimal("250.00")
+            mock_hold.assert_called_once()
+            assert mock_hold.call_args[1]["payment_method_id"] == "pm_saved_card_99"
+            mock_cap.assert_called_once_with(payment_id="pay_inst_1")
 
             # Verify seller transfer (90% of $250.00 = $225.00)
             mock_transfer.assert_called_once()
             tr_kwargs = mock_transfer.call_args[1]
             assert tr_kwargs["destination_account"] == "acct_seller42"
-            assert tr_kwargs["amount"] == 225.0
+            assert tr_kwargs["amount"] == Decimal("225.00")
             assert tr_kwargs["transfer_group"] == "order_501"
 
             # Verify order and installment state
@@ -419,7 +434,8 @@ class TestScenarioB_ShopInstallments:
         admin_user = MagicMock(is_authenticated=True, is_staff=True, email="admin@jehostarter.com")
         order_mock = MagicMock(id=501, status="pending", rejection_reason="")
 
-        with patch("shops.views.get_object_or_404", return_value=order_mock):
+        with patch("shops.views.transaction.atomic"), \
+             patch("shops.views.get_object_or_404", return_value=order_mock):
             view = AdminProcessOrderApprovalView.as_view()
             req = factory.post("/api/shops/admin/orders/501/process-approval/", {"action": "reject", "reason": "Credit check failed"}, format="json")
             force_authenticate(req, user=admin_user)
@@ -449,6 +465,7 @@ class TestScenarioC_AirportDriverService:
             service_type="airport_pickup",
             provider=driver_user,
             price=Decimal("60.00"),
+            total_price=Decimal("60.00"),
             currency="USD",
             payment_id="pay_hold_driver",
             payment_status="authorized",
@@ -457,39 +474,40 @@ class TestScenarioC_AirportDriverService:
             provider_payout=None,
         )
 
-        with patch("services.views.get_object_or_404", return_value=service_request), \
+        with patch("services.views.transaction.atomic"), \
+             patch("services.views.ServiceRequest.objects.select_for_update") as mock_sr_qs, \
              patch("services.views.ServiceProviderProfile.objects.filter") as mock_prof_filter, \
              patch("utils.payment_client.payment_client.capture_payment") as mock_capture, \
              patch("utils.payment_client.payment_client.transfer_funds") as mock_transfer:
-            
+            mock_sr_qs.return_value.get.return_value = service_request
             mock_prof_filter.return_value.first.return_value = driver_profile
             mock_capture.return_value = {"id": "pay_hold_driver", "status": "captured"}
             mock_transfer.return_value = {"id": "tr_driver_1", "status": "paid"}
 
-            # Actual final price from meter is $65.00
-            # Platform fee (15%) = $9.75. Driver net payout (85%) = $55.25
+            # Server-side sr.price is $60.00 (client final_price is ignored)
+            # Platform fee (15%) = $9.00. Driver net payout (85%) = $51.00
             view = UpdateTripStatusView.as_view()
-            req = factory.post("/api/services/202/trip-status/", {"status": "completed", "final_price": "65.00"}, format="json")
+            req = factory.patch("/api/services/202/trip-status/", {"status": "completed", "final_price": "65.00"}, format="json")
             force_authenticate(req, user=driver_user)
             response = view(req, pk=202)
 
             assert response.status_code == status.HTTP_200_OK
             assert response.data["status"] == "completed"
 
-            # Check capture of actual fare
-            mock_capture.assert_called_once_with(payment_id="pay_hold_driver", amount_to_capture=Decimal("65.00"))
+            # Check capture of server-side fare
+            mock_capture.assert_called_once_with(payment_id="pay_hold_driver", amount=Decimal("60.00"))
 
             # Check driver transfer
             mock_transfer.assert_called_once()
             tr_call = mock_transfer.call_args[1]
             assert tr_call["destination_account"] == "acct_driver88"
-            assert tr_call["amount"] == Decimal("55.25")
+            assert tr_call["amount"] == Decimal("51.00")
             assert tr_call["currency"] == "USD"
-            assert tr_call["transfer_group"] == "service_request_202"
+            assert tr_call["transfer_group"] == "sr_202"
 
-            assert service_request.platform_fee == Decimal("9.75")
-            assert service_request.provider_payout == Decimal("55.25")
-            assert service_request.payment_status == "completed"
+            assert service_request.platform_fee == Decimal("9.00")
+            assert service_request.provider_payout == Decimal("51.00")
+            assert service_request.payment_status == "captured"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -631,11 +649,12 @@ class TestInternalWebhookCallbacks:
         sr_mock = MagicMock(id=101, payment_id="pay_hold_123", payment_status="authorized")
         with patch("memberships.internal_views.verify_hmac", return_value=True), \
              patch("memberships.internal_views.hmac.compare_digest", return_value=True), \
-             patch("memberships.internal_views.ServiceRequest.objects.filter") as mock_filter:
+             patch("memberships.internal_views.transaction.atomic"), \
+             patch("memberships.internal_views.ServiceRequest.objects.select_for_update") as mock_filter:
             
-            mock_filter.return_value.first.return_value = sr_mock
+            mock_filter.return_value.filter.return_value.first.return_value = sr_mock
             req = factory.post(
-                "/api/memberships/internal/payment-webhook/",
+                "/api/internal/payments/callback/",
                 webhook_payload,
                 format="json",
                 HTTP_X_SERVICE_TOKEN="valid-token",
@@ -662,11 +681,12 @@ class TestInternalWebhookCallbacks:
         sr_mock = MagicMock(id=101, payment_id="pay_hold_123", payment_status="authorized")
         with patch("memberships.internal_views.verify_hmac", return_value=True), \
              patch("memberships.internal_views.hmac.compare_digest", return_value=True), \
-             patch("memberships.internal_views.ServiceRequest.objects.filter") as mock_filter:
+             patch("memberships.internal_views.transaction.atomic"), \
+             patch("memberships.internal_views.ServiceRequest.objects.select_for_update") as mock_filter:
             
-            mock_filter.return_value.first.return_value = sr_mock
+            mock_filter.return_value.filter.return_value.first.return_value = sr_mock
             req = factory.post(
-                "/api/memberships/internal/payment-webhook/",
+                "/api/internal/payments/callback/",
                 webhook_payload,
                 format="json",
                 HTTP_X_SERVICE_TOKEN="valid-token",

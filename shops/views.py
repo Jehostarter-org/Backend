@@ -1,7 +1,9 @@
 import logging
 import uuid
 from datetime import timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from django.conf import settings
+from django.db import transaction
 from django.contrib.gis.geos import Point
 from django.contrib.gis.db.models.functions import Distance
 from django.contrib.gis.measure import D
@@ -345,21 +347,99 @@ class ShopListingDetailView(generics.RetrieveUpdateDestroyAPIView):
     parser_classes     = [MultiPartParser, FormParser, JSONParser]
 
 
+BOOST_PLAN_PRICES = {
+    7: Decimal("5.00"),
+    14: Decimal("9.00"),
+    30: Decimal("15.00"),
+}
+BOOST_PLAN_PRICES_BY_CURRENCY = {
+    "USD": BOOST_PLAN_PRICES,
+    "AUD": {7: Decimal("7.50"), 14: Decimal("13.50"), 30: Decimal("22.50")},
+    "GBP": {7: Decimal("4.00"), 14: Decimal("7.00"), 30: Decimal("12.00")},
+    "EUR": {7: Decimal("4.50"), 14: Decimal("8.00"), 30: Decimal("13.50")},
+    "NGN": {7: Decimal("7500.00"), 14: Decimal("13500.00"), 30: Decimal("22500.00")},
+}
+
+
 class BoostListingView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
         try:
-            listing = ShopListing.objects.get(pk=pk, shop__owner=request.user)
+            listing = ShopListing.objects.select_related('shop').get(
+                pk=pk,
+                shop__owner=request.user,
+                is_deleted=False,
+                is_available=True,
+            )
         except ShopListing.DoesNotExist:
             return Response({'detail': 'Listing not found.'}, status=404)
         serializer = BoostRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        boost                    = serializer.save(listing=listing, user=request.user, approved=True)
-        listing.is_boosted       = True
-        listing.boost_expires_at = timezone.now() + timedelta(days=boost.duration_days)
-        listing.save()
-        return Response({'detail': 'Listing boosted successfully.'})
+        duration_days = serializer.validated_data.get('duration_days', 7)
+        if duration_days not in BOOST_PLAN_PRICES:
+            return Response(
+                {'detail': f"Invalid duration_days. Allowed values: {sorted(BOOST_PLAN_PRICES.keys())}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        shop_currency = (getattr(listing.shop, 'currency', None) or 'USD').upper()
+        if shop_currency in BOOST_PLAN_PRICES_BY_CURRENCY:
+            currency = shop_currency
+            amount = BOOST_PLAN_PRICES_BY_CURRENCY[currency][duration_days]
+        else:
+            currency = 'USD'
+            amount = BOOST_PLAN_PRICES[duration_days]
+        boost = serializer.save(
+            listing=listing,
+            user=request.user,
+            approved=False,
+            payment_reference='',
+        )
+
+        from utils.payment_client import payment_client
+        frontend_base = getattr(settings, "FRONTEND_URL", "http://localhost:3000").rstrip("/")
+        success_url = f"{frontend_base}/dashboard/listings?boost_payment=success&session_id={{CHECKOUT_SESSION_ID}}"
+        cancel_url = f"{frontend_base}/dashboard/listings?boost_payment=cancelled"
+
+        try:
+            pay_resp = payment_client.create_payment(
+                user_id=request.user.id,
+                amount=amount,
+                currency=currency,
+                purpose="listing_boost",
+                resource_type="boost",
+                resource_id=str(boost.id),
+                idempotency_key=f"boost_{boost.id}",
+                metadata={"listing_id": str(listing.id), "duration_days": duration_days},
+            )
+            payment_id = pay_resp.get("id")
+            boost.payment_reference = payment_id or ""
+            boost.save(update_fields=["payment_reference"])
+
+            init_resp = payment_client.initiate_payment(
+                payment_id=payment_id,
+                provider="stripe",
+                success_url=success_url,
+                cancel_url=cancel_url,
+                customer_email=request.user.email,
+            )
+            return Response({
+                'boost_id': boost.id,
+                'payment_id': payment_id,
+                'checkout_url': init_resp.get('checkout_url'),
+                'session_id': init_resp.get('session_id'),
+                'amount': float(amount),
+                'currency': currency,
+                'detail': 'Boost checkout initiated. Listing will be boosted once payment is confirmed.',
+            }, status=status.HTTP_200_OK)
+        except Exception as exc:
+            logger.error("Failed to initiate boost payment for BoostRequest %s: %s", boost.id, exc)
+            boost.delete()
+            return Response(
+                {'detail': 'Boost payment could not be initiated. Please try again later.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
 
 
 class BoostedListingsView(generics.ListAPIView):
@@ -730,21 +810,26 @@ def _charge_installment(order, installment):
     Raises on any payment failure so the caller can report it; the installment is only
     marked paid when both the authorization and the capture succeeded.
     """
+    from decimal import Decimal, ROUND_HALF_UP
     from utils.payment_client import payment_client
 
-    charge_amount = float(installment.amount)
-    fee_amount = round(charge_amount * 0.10, 2)  # 10% platform commission
-    seller_payout = round(charge_amount - fee_amount, 2)
+    charge_dec = Decimal(str(installment.amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    fee_dec = (charge_dec * Decimal("0.10")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    payout_dec = charge_dec - fee_dec
+    charge_amount = float(charge_dec)
+    fee_amount = float(fee_dec)
+    seller_payout = float(payout_dec)
     group = order.transfer_group or f"order_{order.id}"
 
+    retry_suffix = f"_{uuid.uuid4().hex[:6]}" if installment.status == 'failed' else ""
     pay_resp = payment_client.create_payment(
         user_id=order.buyer_id,
-        amount=charge_amount,
+        amount=charge_dec,
         currency=order.currency or 'USD',
         purpose='shop_installment',
-        resource_type='order',
-        resource_id=str(order.id),
-        idempotency_key=f"order_{order.id}_inst_{installment.installment_number}",
+        resource_type='installment',
+        resource_id=str(installment.id),
+        idempotency_key=f"order_{order.id}_inst_{installment.installment_number}_{order.stripe_payment_method_id or 'default'}{retry_suffix}",
         metadata={
             'order_id': str(order.id),
             'installment_id': str(installment.id),
@@ -752,6 +837,8 @@ def _charge_installment(order, installment):
         },
     )
     payment_id = pay_resp.get('id')
+    installment.payment_id = payment_id or ''
+    installment.save(update_fields=['payment_id'])
 
     # Authorize with the stored payment method, then capture straight away.
     payment_client.create_hold(
@@ -760,31 +847,46 @@ def _charge_installment(order, installment):
         payment_method_id=order.stripe_payment_method_id or None,
         transfer_group=group,
     )
-    payment_client.capture_payment(payment_id=payment_id)
+    try:
+        payment_client.capture_payment(payment_id=payment_id)
+    except Exception:
+        try:
+            payment_client.release_hold(payment_id=payment_id, reason="capture_failed")
+            installment.status = 'failed'
+            installment.payment_id = ''
+            installment.save(update_fields=['status', 'payment_id'])
+        except Exception as rel_exc:
+            logger.error("Failed to release hold %s after capture failure: %s", payment_id, rel_exc)
+        raise
 
     installment.status = 'paid'
     installment.paid_at = timezone.now()
-    installment.payment_id = payment_id or ''
-    installment.platform_fee_amount = fee_amount
-    installment.seller_amount = seller_payout
+    installment.platform_fee_amount = fee_dec
+    installment.seller_amount = payout_dec
     installment.save()
 
     transferred = False
     shop = order.shop
     if shop.stripe_account_id:
-        payment_client.transfer_funds(
-            destination_account=shop.stripe_account_id,
-            amount=seller_payout,
-            currency=order.currency or 'USD',
-            source_payment_id=payment_id,
-            transfer_group=group,
-            metadata={
-                'order_id': str(order.id),
-                'installment_id': str(installment.id),
-                'shop_id': str(shop.id),
-            },
-        )
-        transferred = True
+        try:
+            payment_client.transfer_funds(
+                destination_account=shop.stripe_account_id,
+                amount=payout_dec,
+                currency=order.currency or 'USD',
+                source_payment_id=payment_id,
+                transfer_group=group,
+                metadata={
+                    'order_id': str(order.id),
+                    'installment_id': str(installment.id),
+                    'shop_id': str(shop.id),
+                },
+            )
+            transferred = True
+        except Exception as tr_exc:
+            logger.error(
+                "Seller transfer failed for captured installment %s (payment %s): %s",
+                installment.id, payment_id, tr_exc,
+            )
 
     return {
         'installment_paid': installment.installment_number,
@@ -794,6 +896,35 @@ def _charge_installment(order, installment):
         'payment_id': payment_id,
         'seller_transferred': transferred,
     }
+
+
+def _shop_can_receive_payouts(shop):
+    """
+    Marketplace rule: a shop can only sell once its Stripe Connect payout account is
+    ready, because the seller's share is transferred to that account when the buyer pays.
+    Otherwise the money would stay on the platform account with no one to pay it to.
+    Set REQUIRE_SELLER_PAYOUT_SETUP=False in settings to switch the rule off.
+    """
+    from django.conf import settings as dj_settings
+    if not getattr(dj_settings, 'REQUIRE_SELLER_PAYOUT_SETUP', True):
+        return True
+    if not shop.stripe_account_id:
+        return False
+    if shop.stripe_onboarding_completed:
+        return True
+    # The stored flag can be stale (it is refreshed when the seller opens the payouts
+    # page), so check with Stripe once before turning a buyer away.
+    from utils.payment_client import payment_client
+    try:
+        acc = payment_client.get_connected_account(shop.stripe_account_id)
+    except Exception as exc:
+        logger.error("Could not verify payout account %s for shop %s: %s", shop.stripe_account_id, shop.id, exc)
+        return False
+    ready = bool(acc.get('payouts_enabled') or acc.get('charges_enabled'))
+    if ready:
+        shop.stripe_onboarding_completed = True
+        shop.save(update_fields=['stripe_onboarding_completed'])
+    return ready
 
 
 class CreateOrderView(APIView):
@@ -816,10 +947,22 @@ class CreateOrderView(APIView):
         # 'weekly' -> due every 7 days, anything else (default 'monthly') -> every 30 days
         interval_days = 7 if request.data.get('interval') == 'weekly' else 30
 
-        listing = get_object_or_404(ShopListing, pk=listing_id, is_available=True)
+        listing = get_object_or_404(
+            ShopListing,
+            pk=listing_id,
+            is_available=True,
+            is_deleted=False,
+            shop__is_active=True,
+        )
 
         if listing.shop.owner == request.user:
             return Response({'detail': 'You cannot purchase items from your own shop.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not _shop_can_receive_payouts(listing.shop):
+            return Response(
+                {'detail': 'This seller has not finished setting up payouts yet, so this item cannot be purchased right now. Please try again later.'},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         total_price = listing.price
         currency = listing.currency or 'USD'
@@ -840,12 +983,13 @@ class CreateOrderView(APIView):
         # of order go through the same charge path.
         if payment_type in ('full', 'installment'):
             count = 1 if payment_type == 'full' else max(1, min(installments_count, 12))
-            base_amt = round(float(total_price) / count, 2)
+            total_dec = Decimal(str(total_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            base_amt = (total_dec / Decimal(count)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             for i in range(1, count + 1):
-                amt = base_amt if i < count else round(float(total_price) - (base_amt * (count - 1)), 2)
+                amt = base_amt if i < count else (total_dec - (base_amt * Decimal(count - 1)))
                 due_date = timezone.now() + timedelta(days=interval_days * (i - 1))
-                fee = round(amt * 0.10, 2)  # 10% platform commission
-                seller_net = round(amt - fee, 2)
+                fee = (amt * Decimal("0.10")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                seller_net = amt - fee
                 inst = InstallmentSchedule.objects.create(
                     order=order,
                     installment_number=i,
@@ -879,7 +1023,12 @@ class CreateOrderView(APIView):
                 order.stripe_customer_id = customer_id
                 order.save(update_fields=['stripe_customer_id'])
         except Exception as exc:
-            logger.warning("SetupIntent creation skipped/failed: %s", exc)
+            logger.error("SetupIntent creation failed for Order %s: %s", order.id, exc)
+            order.delete()
+            return Response(
+                {'detail': 'Could not initialize payment setup. Please try again later.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
 
         return Response({
             'order': OrderSerializer(order).data,
@@ -896,40 +1045,47 @@ class AttachOrderPaymentMethodView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
-        order = get_object_or_404(Order, pk=pk, buyer=request.user)
         payment_method_id = request.data.get('payment_method_id')
-        customer_id = request.data.get('customer_id') or getattr(request.user, 'stripe_customer_id', '')
-
         if not payment_method_id:
             return Response({'detail': 'payment_method_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        order.stripe_payment_method_id = payment_method_id
-        if customer_id:
-            order.stripe_customer_id = customer_id
-        order.save(update_fields=['stripe_payment_method_id', 'stripe_customer_id'])
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update(), pk=pk, buyer=request.user)
+            if order.status != 'pending':
+                return Response(
+                    {'detail': f"Cannot attach payment method to order in '{order.status}' status."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        data = {
-            'order_id': order.id,
-            'stripe_payment_method_id': order.stripe_payment_method_id,
-            'stripe_customer_id': order.stripe_customer_id,
-            'status': order.status,
-            'message': 'Payment method successfully attached to order.',
-        }
+            order.stripe_payment_method_id = payment_method_id
+            if not order.stripe_customer_id:
+                fallback_customer_id = getattr(request.user, 'stripe_customer_id', '') or request.data.get('customer_id') or ''
+                if fallback_customer_id:
+                    order.stripe_customer_id = fallback_customer_id
+            order.save(update_fields=['stripe_payment_method_id', 'stripe_customer_id'])
 
-        # Installment orders wait for admin approval (which charges installment #1).
-        # A full payment has no approval step, so charge it as soon as the card is saved.
-        if order.payment_type == 'full' and order.status == 'pending':
-            installment = order.installments.filter(installment_number=1).first()
-            if installment and installment.status != 'paid':
-                try:
-                    data.update(_charge_installment(order, installment))
-                    order.status = 'approved'
-                    order.save(update_fields=['status'])
-                    data['status'] = order.status
-                    data['message'] = 'Payment successful.'
-                except Exception as exc:
-                    logger.error("Full payment failed for Order %s: %s", order.id, exc)
-                    return Response({'detail': "Payment could not be processed. Please check your card details or try another card."}, status=status.HTTP_502_BAD_GATEWAY)
+            data = {
+                'order_id': order.id,
+                'stripe_payment_method_id': order.stripe_payment_method_id,
+                'stripe_customer_id': order.stripe_customer_id,
+                'status': order.status,
+                'message': 'Payment method successfully attached to order.',
+            }
+
+            # Installment orders wait for admin approval (which charges installment #1).
+            # A full payment has no approval step, so charge it as soon as the card is saved.
+            if order.payment_type == 'full' and order.status == 'pending':
+                installment = order.installments.select_for_update().filter(installment_number=1).first()
+                if installment and installment.status != 'paid':
+                    try:
+                        data.update(_charge_installment(order, installment))
+                        order.status = 'approved'
+                        order.save(update_fields=['status'])
+                        data['status'] = order.status
+                        data['message'] = 'Payment successful.'
+                    except Exception as exc:
+                        logger.error("Full payment failed for Order %s: %s", order.id, exc)
+                        return Response({'detail': "Payment could not be processed. Please check your card details or try another card."}, status=status.HTTP_502_BAD_GATEWAY)
 
         return Response(data, status=status.HTTP_200_OK)
 
@@ -968,42 +1124,55 @@ class AdminProcessOrderApprovalView(APIView):
     permission_classes = [IsAdminUser]
 
     def post(self, request, pk):
-        order = get_object_or_404(Order, pk=pk)
         action = request.data.get('action')
         reason = request.data.get('reason', '')
 
         if action not in ('approve', 'reject'):
             return Response({'detail': "Action must be 'approve' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)
 
-        if action == 'reject':
-            order.status = 'rejected'
-            order.rejection_reason = reason
-            order.save(update_fields=['status', 'rejection_reason'])
-            return Response({
-                'order_id': order.id,
-                'status': order.status,
-                'rejection_reason': order.rejection_reason,
-                'message': 'Order rejected successfully.',
-            }, status=status.HTTP_200_OK)
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update(), pk=pk)
 
-        # ── Approve flow: Charge installment #1 ──────────────────────────────
-        first_installment = order.installments.filter(installment_number=1).first()
-        if not first_installment:
-            return Response({'detail': 'No installment schedule found for this order.'}, status=status.HTTP_400_BAD_REQUEST)
+            if order.status != 'pending':
+                return Response({'detail': f"Order cannot be processed in '{order.status}' status."}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            result = _charge_installment(order, first_installment)
-            order.status = 'approved'
-            order.save(update_fields=['status'])
-            return Response({
-                'order_id': order.id,
-                'status': order.status,
-                **result,
-                'message': 'Order approved and installment #1 processed.',
-            }, status=status.HTTP_200_OK)
-        except Exception as exc:
-            logger.error("Failed to charge installment #1 for Order %s: %s", order.id, exc)
-            return Response({'detail': "Payment could not be processed. Please check your card details or try another card."}, status=status.HTTP_502_BAD_GATEWAY)
+            if action == 'reject':
+                order.status = 'rejected'
+                order.rejection_reason = reason
+                order.save(update_fields=['status', 'rejection_reason'])
+                return Response({
+                    'order_id': order.id,
+                    'status': order.status,
+                    'rejection_reason': order.rejection_reason,
+                    'message': 'Order rejected successfully.',
+                }, status=status.HTTP_200_OK)
+
+            if not order.stripe_payment_method_id:
+                return Response(
+                    {'detail': 'Buyer has not attached a payment method to this order yet.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ── Approve flow: Charge installment #1 ──────────────────────────────
+            first_installment = order.installments.select_for_update().filter(installment_number=1).first()
+            if not first_installment:
+                return Response({'detail': 'No installment schedule found for this order.'}, status=status.HTTP_400_BAD_REQUEST)
+            if first_installment.status == 'paid':
+                return Response({'detail': 'First installment is already paid.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            try:
+                result = _charge_installment(order, first_installment)
+                order.status = 'approved'
+                order.save(update_fields=['status'])
+                return Response({
+                    'order_id': order.id,
+                    'status': order.status,
+                    **result,
+                    'message': 'Order approved and installment #1 processed.',
+                }, status=status.HTTP_200_OK)
+            except Exception as exc:
+                logger.error("Failed to charge installment #1 for Order %s: %s", order.id, exc)
+                return Response({'detail': "Payment could not be processed. Please check your card details or try another card."}, status=status.HTTP_502_BAD_GATEWAY)
 
 
 class AdminOrderListView(generics.ListAPIView):
@@ -1047,7 +1216,7 @@ class ShopStripeConnectOnboardingView(APIView):
             if not shop.stripe_account_id:
                 acc_resp = payment_client.create_connected_account(
                     email=request.user.email,
-                    country=shop.country_code or 'US',
+                    country=shop.country_code or 'AU',
                     business_type='company' if getattr(getattr(shop, 'approval_request', None), 'business_name', '') else 'individual',
                     metadata={
                         'shop_id': str(shop.id),
@@ -1057,8 +1226,9 @@ class ShopStripeConnectOnboardingView(APIView):
                 shop.stripe_account_id = acc_resp.get('account_id')
                 shop.save(update_fields=['stripe_account_id'])
 
-            refresh_url = request.data.get('refresh_url') or f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/payouts?connect=refresh"
-            return_url = request.data.get('return_url') or f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/payouts?connect=return"
+            from utils.payment_client import safe_frontend_redirect_url
+            refresh_url = safe_frontend_redirect_url(request.data.get('refresh_url'), "/dashboard/payouts?connect=refresh")
+            return_url = safe_frontend_redirect_url(request.data.get('return_url'), "/dashboard/payouts?connect=return")
 
             link_resp = payment_client.create_account_link(
                 account_id=shop.stripe_account_id,
