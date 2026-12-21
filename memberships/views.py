@@ -99,27 +99,65 @@ class UpgradeMembershipView(APIView):
             client = PaymentServiceClient()
             try:
                 payment_info = client.get_payment(payment_reference)
-                if payment_info.get("status") == "paid":
-                    user.memberships.filter(is_active=True).update(is_active=False)
-                    membership = UserMembership.objects.create(
-                        user=user, plan=plan_name, country_code=country,
-                        expires_at=timezone.now() + timedelta(days=plan.duration_days),
-                        payment_reference=payment_reference,
-                        payment_gateway=payment_info.get("provider", "stripe"),
-                        amount_paid=plan.price,
-                        currency_paid=plan.currency,
+                if (
+                    str(payment_info.get("user_id")) != str(user.id)
+                    or payment_info.get("resource_type") != "membership"
+                    or payment_info.get("resource_id") != plan_name
+                ):
+                    return Response(
+                        {"detail": "Payment does not match the authenticated user or requested plan."},
+                        status=status.HTTP_403_FORBIDDEN,
                     )
+                if payment_info.get("status") == "paid":
+                    from django.contrib.auth import get_user_model
+                    from django.db import transaction
+                    canonical_ref = payment_info.get("id") or payment_reference
+                    User = get_user_model()
+                    with transaction.atomic():
+                        User.objects.select_for_update().get(pk=user.pk)
+                        claimed = UserMembership.objects.filter(
+                            payment_reference__in=[payment_reference, canonical_ref]
+                        ).first()
+                        if claimed:
+                            # Same user, already active (e.g. the payment callback or an
+                            # earlier verify call created it): treat as success.
+                            if claimed.user_id == user.id and claimed.is_active:
+                                return Response(
+                                    UserMembershipSerializer(claimed).data,
+                                    status=status.HTTP_200_OK,
+                                )
+                            return Response(
+                                {"detail": "Payment reference has already been claimed."},
+                                status=status.HTTP_409_CONFLICT,
+                            )
+                        user.memberships.filter(is_active=True).update(is_active=False)
+                        membership = UserMembership.objects.create(
+                            user=user, plan=plan_name, country_code=country,
+                            expires_at=timezone.now() + timedelta(days=plan.duration_days),
+                            payment_reference=canonical_ref,
+                            payment_gateway=payment_info.get("provider", "stripe"),
+                            amount_paid=plan.price,
+                            currency_paid=plan.currency,
+                        )
                     return Response(UserMembershipSerializer(membership).data, status=status.HTTP_201_CREATED)
-            except Exception:
-                pass  # Fall through to standard checkout initiation
+                return Response(
+                    {"detail": f"Payment status is '{payment_info.get('status')}', not paid."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            except Exception as exc:
+                logger.warning(f"Failed to verify payment_reference {payment_reference}: {exc}")
+                return Response(
+                    {"detail": "Unable to verify payment reference."},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
 
         # Standard Option A: Monolith Orchestration to kick off Stripe Checkout
         from django.conf import settings
         from utils.payment_client import PaymentServiceClient, PaymentClientError
 
         frontend_base = getattr(settings, 'FRONTEND_URL', 'http://localhost:3000').rstrip('/')
-        success_url = serializer.validated_data.get('success_url') or f"{frontend_base}/customer-details/payment/verify?reference={{CHECKOUT_SESSION_ID}}&session_id={{CHECKOUT_SESSION_ID}}"
-        cancel_url = serializer.validated_data.get('cancel_url') or f"{frontend_base}/customer-details/packages"
+        success_url = f"{frontend_base}/customer-details/payment/verify?reference={{CHECKOUT_SESSION_ID}}&session_id={{CHECKOUT_SESSION_ID}}"
+        cancel_url = f"{frontend_base}/customer-details/packages"
 
         idempotency_key = f"upgrade_{plan_name}_{user.id}_{int(timezone.now().timestamp())}"
         client = PaymentServiceClient()

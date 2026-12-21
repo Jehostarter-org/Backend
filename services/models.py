@@ -38,9 +38,11 @@ class ServiceRequest(models.Model):
     payment_id   = models.CharField(max_length=26, blank=True, help_text="Payment ULID in payment service")
     payment_status = models.CharField(max_length=20, default='unpaid', choices=[
         ('unpaid', 'Unpaid'),
+        ('pending', 'Pending Confirmation'),
         ('authorized', 'Authorized Hold'),
         ('captured', 'Captured / Paid'),
         ('released', 'Released / Canceled'),
+        ('failed', 'Failed'),
         ('refunded', 'Refunded'),
     ])
     platform_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
@@ -88,9 +90,7 @@ class ServiceRequest(models.Model):
     
     @property
     def total_price(self):
-        """Return the final price including distance multiplier"""
-        if self.price and self.distance_price_multiplier:
-            return self.price * self.distance_price_multiplier
+        """Return the computed price (UpdateServiceRequestDistanceView already stores total in self.price)."""
         return self.price
     
     @property
