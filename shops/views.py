@@ -1058,10 +1058,15 @@ class AttachOrderPaymentMethodView(APIView):
                 )
 
             order.stripe_payment_method_id = payment_method_id
+            # The Stripe customer id is only ever taken from our own records (set server-side
+            # when the SetupIntent was created, or stored on the user), never from the request.
             if not order.stripe_customer_id:
-                fallback_customer_id = getattr(request.user, 'stripe_customer_id', '') or request.data.get('customer_id') or ''
-                if fallback_customer_id:
-                    order.stripe_customer_id = fallback_customer_id
+                order.stripe_customer_id = getattr(request.user, 'stripe_customer_id', '') or ''
+            if not order.stripe_customer_id:
+                return Response(
+                    {'detail': 'No payment customer is linked to this order. Please restart checkout.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             order.save(update_fields=['stripe_payment_method_id', 'stripe_customer_id'])
 
             data = {

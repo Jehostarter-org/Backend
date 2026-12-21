@@ -843,7 +843,7 @@ class UpdateTripStatusView(APIView):
             if mapped_status == 'completed' and sr.payment_id and sr.payment_status in ('authorized', 'held'):
                 from decimal import Decimal, ROUND_HALF_UP
                 from utils.payment_client import payment_client
-                server_amount = sr.total_price() if callable(getattr(sr, 'total_price', None)) else getattr(sr, 'price', None)
+                server_amount = sr.price
                 raw_amount = server_amount or sr.price or Decimal("0.00")
                 final_amount = Decimal(str(raw_amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 if final_amount > Decimal("0.00"):
@@ -1728,7 +1728,7 @@ class ServiceRequestPaymentHoldView(APIView):
                 return Response({'detail': f'Payment is already {sr.payment_status}.'}, status=status.HTTP_400_BAD_REQUEST)
 
             payment_method_id = request.data.get('payment_method_id')
-            server_amount = sr.total_price() if callable(getattr(sr, 'total_price', None)) else getattr(sr, 'price', None)
+            server_amount = sr.price
             amount = server_amount or getattr(sr, 'price', None) or 0
             if not amount or float(amount) <= 0:
                 return Response({'detail': 'Service request does not have a valid server-side price.'}, status=status.HTTP_400_BAD_REQUEST)
