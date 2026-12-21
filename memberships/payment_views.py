@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 
 from .models import MembershipPlan, UserMembership
 from .serializers import UserMembershipSerializer
+from .services import MembershipPurchaseBlocked, activate_membership, check_can_buy
 from utils.payment_client import PaymentServiceClient, PaymentClientError, safe_frontend_redirect_url
 
 logger = logging.getLogger("backend.payments")
@@ -33,6 +34,11 @@ class InitializePaymentView(APIView):
                 {"detail": "Invalid plan. Allowed plans are 'silver' and 'gold'."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        try:
+            check_can_buy(user, plan_name)
+        except MembershipPurchaseBlocked as blocked:
+            return Response(blocked.as_response_data(), status=blocked.status_code)
+
         country = user.current_country or "AU"
 
         currency = getattr(settings, 'COUNTRY_CURRENCY_MAP', {}).get(country, 'USD')
@@ -139,7 +145,7 @@ class VerifyPaymentStatusView(APIView):
         user = request.user
 
         # 1. Check if user already has active membership with this exact reference
-        active_mem = user.memberships.filter(is_active=True, payment_reference=reference).first()
+        active_mem = user.memberships.active().filter(payment_reference=reference).first()
         if active_mem:
             return Response(
                 {
@@ -186,7 +192,7 @@ class VerifyPaymentStatusView(APIView):
                     payment_reference__in=[reference, canonical_ref]
                 ).first()
                 if existing_claim:
-                    if existing_claim.user_id == user.id and existing_claim.is_active:
+                    if existing_claim.user_id == user.id:
                         return Response(
                             {
                                 "status": "success",
@@ -201,24 +207,13 @@ class VerifyPaymentStatusView(APIView):
                         status=status.HTTP_409_CONFLICT,
                     )
 
-                country = user.current_country or "AU"
-                plan = MembershipPlan.objects.filter(plan=plan_name, country_code=country).first()
-                if not plan:
-                    plan = MembershipPlan.objects.filter(plan=plan_name).first()
-                duration = plan.duration_days if plan else 30
-
-                user.memberships.filter(is_active=True).update(is_active=False)
-                new_membership = UserMembership.objects.create(
-                    user=user,
-                    plan=plan_name,
-                    country_code=country,
-                    started_at=timezone.now(),
-                    expires_at=timezone.now() + timedelta(days=duration),
-                    is_active=True,
-                    payment_reference=canonical_ref,
-                    payment_gateway=payment_info.get("provider", "stripe"),
-                    amount_paid=Decimal(str(payment_info.get("amount", plan.price if plan else 0))),
-                    currency_paid=payment_info.get("currency", "USD"),
+                new_membership, _ = activate_membership(
+                    user,
+                    plan_name,
+                    canonical_ref,
+                    amount=payment_info.get("amount"),
+                    currency=payment_info.get("currency", ""),
+                    provider=payment_info.get("provider", "stripe"),
                 )
 
             return Response(
@@ -254,7 +249,7 @@ class VerifyGoldPlanPaymentView(APIView):
             view = VerifyPaymentStatusView()
             return view.get(request, reference, expected_plan="gold")
 
-        active = user.memberships.filter(is_active=True, plan="gold").first()
+        active = user.memberships.active().filter(plan="gold").first()
         if active:
             return Response({"status": "success", "membership": UserMembershipSerializer(active).data})
 

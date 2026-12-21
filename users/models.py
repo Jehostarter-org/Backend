@@ -85,7 +85,7 @@ class User(AbstractUser):
 
     @property
     def active_membership(self):
-        return self.memberships.filter(is_active=True).first()
+        return self.memberships.active().first()
 
     @property
     def membership_plan(self):

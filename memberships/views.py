@@ -10,6 +10,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import EligibilityCheck, EligibilityDocument, MembershipPlan, UserMembership
+from .services import MembershipPurchaseBlocked, activate_membership, check_can_buy
 from .serializers import (
     AdminEligibilityDetailSerializer,
     AdminEligibilityListSerializer,
@@ -40,10 +41,25 @@ class MyMembershipView(generics.RetrieveAPIView):
     def retrieve(self, request, *args, **kwargs):
         # Return null (not a blank object) when the user has no active membership,
         # so the frontend can tell "no membership" apart from "unknown status".
-        membership = request.user.memberships.filter(is_active=True).first()
+        membership = request.user.memberships.active().first()
         if membership is None:
             return Response(None)
         return Response(self.get_serializer(membership).data)
+
+
+class GoldAvailabilityView(APIView):
+    """GET /api/memberships/gold/availability/
+
+    Tells the upgrade page whether the user may buy (or renew) Gold right now, and why not.
+    `reason` is null, "already_gold" or "gold_not_available_after_arrival".
+    """
+
+    def get(self, request):
+        try:
+            check_can_buy(request.user, 'gold')
+        except MembershipPurchaseBlocked as blocked:
+            return Response({'available': False, 'reason': blocked.code, **blocked.as_response_data()})
+        return Response({'available': True, 'reason': None})
 
 
 class UpgradeMembershipView(APIView):
@@ -91,7 +107,7 @@ class UpgradeMembershipView(APIView):
 
         # If payment_reference is passed, handle verification / completion
         if payment_reference:
-            existing = user.memberships.filter(is_active=True, payment_reference=payment_reference).first()
+            existing = user.memberships.active().filter(payment_reference=payment_reference).first()
             if existing:
                 return Response(UserMembershipSerializer(existing).data, status=status.HTTP_200_OK)
 
@@ -121,7 +137,7 @@ class UpgradeMembershipView(APIView):
                         if claimed:
                             # Same user, already active (e.g. the payment callback or an
                             # earlier verify call created it): treat as success.
-                            if claimed.user_id == user.id and claimed.is_active:
+                            if claimed.user_id == user.id:
                                 return Response(
                                     UserMembershipSerializer(claimed).data,
                                     status=status.HTTP_200_OK,
@@ -130,14 +146,14 @@ class UpgradeMembershipView(APIView):
                                 {"detail": "Payment reference has already been claimed."},
                                 status=status.HTTP_409_CONFLICT,
                             )
-                        user.memberships.filter(is_active=True).update(is_active=False)
-                        membership = UserMembership.objects.create(
-                            user=user, plan=plan_name, country_code=country,
-                            expires_at=timezone.now() + timedelta(days=plan.duration_days),
-                            payment_reference=canonical_ref,
-                            payment_gateway=payment_info.get("provider", "stripe"),
-                            amount_paid=plan.price,
-                            currency_paid=plan.currency,
+                        membership, _ = activate_membership(
+                            user,
+                            plan_name,
+                            canonical_ref,
+                            amount=payment_info.get("amount", plan.price),
+                            currency=payment_info.get("currency") or plan.currency,
+                            provider=payment_info.get("provider", "stripe"),
+                            country=country,
                         )
                     return Response(UserMembershipSerializer(membership).data, status=status.HTTP_201_CREATED)
                 return Response(
@@ -152,6 +168,11 @@ class UpgradeMembershipView(APIView):
                 )
 
         # Standard Option A: Monolith Orchestration to kick off Stripe Checkout
+        try:
+            check_can_buy(user, plan_name)
+        except MembershipPurchaseBlocked as blocked:
+            return Response(blocked.as_response_data(), status=blocked.status_code)
+
         from django.conf import settings
         from utils.payment_client import PaymentServiceClient, PaymentClientError
 

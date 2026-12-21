@@ -22,6 +22,7 @@ def test_verify_payment_rejects_other_users_payment():
     factory = APIRequestFactory()
     user = MagicMock(id="01USER_B_000000000000000000", is_authenticated=True)
     user.memberships.filter.return_value.first.return_value = None
+    user.memberships.active.return_value.filter.return_value.first.return_value = None
 
     with patch("memberships.payment_views.PaymentServiceClient") as mock_cls:
         mock_cls.return_value.get_payment.return_value = {
@@ -52,6 +53,7 @@ def test_upgrade_membership_rejects_plan_mismatch():
     factory = APIRequestFactory()
     user = MagicMock(id="01USER_A_000000000000000000", current_country="US", is_authenticated=True)
     user.memberships.filter.return_value.first.return_value = None
+    user.memberships.active.return_value.filter.return_value.first.return_value = None
     plan_mock = MagicMock(plan="gold", price=Decimal("25.00"), currency="USD", duration_days=30)
 
     with patch("memberships.views.MembershipPlan.objects.filter") as mock_filter, \
