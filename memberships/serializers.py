@@ -9,10 +9,23 @@ class MembershipPlanSerializer(serializers.ModelSerializer):
 
 
 class UserMembershipSerializer(serializers.ModelSerializer):
+    days_remaining = serializers.SerializerMethodField()
+    can_renew      = serializers.SerializerMethodField()
+
     class Meta:
         model  = UserMembership
-        fields = ['id', 'plan', 'country_code', 'started_at', 'expires_at', 'is_active']
+        fields = ['id', 'plan', 'country_code', 'started_at', 'expires_at', 'is_active',
+                  'days_remaining', 'can_renew']
         read_only_fields = ['id', 'started_at', 'is_active']
+
+    def get_days_remaining(self, obj):
+        from .services import days_remaining
+        return days_remaining(obj)
+
+    def get_can_renew(self, obj):
+        """True in the last days of Gold, when buying again adds to the end of this period."""
+        from .services import can_renew, has_arrived
+        return obj.plan == 'gold' and can_renew(obj) and not has_arrived(obj.user)
 
 
 class UpgradeMembershipSerializer(serializers.Serializer):

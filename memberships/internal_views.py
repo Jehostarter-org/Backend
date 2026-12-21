@@ -16,6 +16,7 @@ from rest_framework import permissions, status
 from rest_framework.views import APIView
 
 from .models import MembershipPlan, UserMembership
+from .services import activate_membership, deactivate_refunded
 from shops.models import BoostRequest, ShopListing, Order, InstallmentSchedule
 from services.models import ServiceRequest
 
@@ -189,34 +190,17 @@ class InternalPaymentCallbackView(APIView):
                         logger.error(f"Callback user_id {user_id} not found in database")
                         return JsonResponse({"detail": "User not found."}, status=404)
 
-                    if UserMembership.objects.filter(payment_reference=payment_id).exists():
+                    _, created = activate_membership(
+                        user,
+                        resource_id,  # the plan name, e.g. "gold"
+                        payment_id,
+                        amount=amount,
+                        currency=currency or "USD",
+                        provider=provider,
+                    )
+                    if not created:
                         logger.info(f"Ignoring duplicate membership callback for payment {payment_id}")
                         return JsonResponse({"status": "success", "event": event, "payment_id": payment_id, "duplicate": True})
-
-                    plan_name = resource_id  # e.g. "gold" or "silver"
-                    country = user.current_country or "AU"
-                    plan = MembershipPlan.objects.filter(plan=plan_name, country_code=country).first()
-                    if not plan:
-                        plan = MembershipPlan.objects.filter(plan=plan_name).first()
-                    duration = plan.duration_days if plan else 30
-
-                    # Deactivate previous active memberships
-                    user.memberships.filter(is_active=True).update(is_active=False)
-
-                    # Create new active membership
-                    UserMembership.objects.create(
-                        user=user,
-                        plan=plan_name,
-                        country_code=country,
-                        started_at=timezone.now(),
-                        expires_at=timezone.now() + timedelta(days=duration),
-                        is_active=True,
-                        payment_reference=payment_id,
-                        payment_gateway=provider,
-                        amount_paid=Decimal(str(amount)) if amount is not None else None,
-                        currency_paid=currency or "USD",
-                    )
-                    logger.info(f"Activated {plan_name} membership for user {user.id}")
 
                 elif resource_type == "boost":
                     boost = BoostRequest.objects.select_for_update().filter(id=resource_id).first()
@@ -309,7 +293,7 @@ class InternalPaymentCallbackView(APIView):
                     if any(not _covers_full_amount(amount, m.amount_paid) for m in memberships):
                         logger.info(f"Partial refund of {amount} for payment {payment_id}: membership kept active")
                     else:
-                        UserMembership.objects.filter(payment_reference=payment_id).update(is_active=False)
+                        deactivate_refunded(payment_id)
                         logger.info(f"Deactivated membership for refunded payment {payment_id}")
                 elif resource_type == "boost":
                     boost = (

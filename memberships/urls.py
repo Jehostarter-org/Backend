@@ -5,6 +5,7 @@ from .views import (
     CheckGoldEligibilityHomeView,
     MembershipPlanListView,
     MyMembershipView,
+    GoldAvailabilityView,
     UpgradeMembershipView,
     AdminEligibilityListAllView,
     AdminEligibilityDetailView,
@@ -15,6 +16,7 @@ from .views import (
 urlpatterns = [
     path('plans/', MembershipPlanListView.as_view(), name='membership_plans'),
     path('my/', MyMembershipView.as_view(), name='my_membership'),
+    path('gold/availability/', GoldAvailabilityView.as_view(), name='gold_availability'),
     path('upgrade/', UpgradeMembershipView.as_view(), name='upgrade_membership'),
     path('plan/gold/eligibility/check/destination', CheckGoldEligibilityDestinationView.as_view(), name='gold_eligibility_destination'),
     path('plan/gold/eligibility/check/home', CheckGoldEligibilityHomeView.as_view(), name='gold_eligibility_home'),

@@ -312,6 +312,10 @@ STRAWBERRY_DJANGO = {
 }
 
 # ─── Platform Config ──────────────────────────────────────────────────────────
+# Gold members may renew in the last N days of their membership; the new period is added
+# on to the end of the current one.
+GOLD_RENEWAL_WINDOW_DAYS = int(os.environ.get('GOLD_RENEWAL_WINDOW_DAYS', '7'))
+
 COUNTRY_CURRENCY_MAP = {
     'NG': 'NGN', 'GH': 'GHS', 'CM': 'XAF', 'KE': 'KES',
     'ZA': 'ZAR', 'ZW': 'USD', 'UG': 'UGX',

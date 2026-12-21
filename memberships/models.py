@@ -1,6 +1,7 @@
 from ulid import ULID
 from django.db import models
 from django.conf import settings
+from django.utils import timezone
 
 
 def generate_ulid():
@@ -43,6 +44,15 @@ class MembershipPlan(models.Model):
         return f"{self.plan} – {self.country_code} ({self.currency} {self.price})"
 
 
+class UserMembershipQuerySet(models.QuerySet):
+    def active(self):
+        """Memberships that are switched on AND not yet past their expiry date.
+
+        This is the only definition of "active": a membership stops counting the moment
+        it expires, even before the daily expire_memberships job switches it off."""
+        return self.filter(is_active=True, expires_at__gt=timezone.now())
+
+
 class UserMembership(models.Model):
     """Active or past membership subscription for a user."""
     id = models.CharField(primary_key=True, max_length=26, default=generate_ulid, editable=False)
@@ -59,6 +69,15 @@ class UserMembership(models.Model):
     payment_gateway   = models.CharField(max_length=50, blank=True)
     amount_paid       = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     currency_paid     = models.CharField(max_length=3, blank=True)
+
+    # Set when this membership renewed an earlier one before it ended: the new period was
+    # added on to the end of that one. Used to give the earlier period back if this
+    # renewal is fully refunded.
+    renewed_from = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='renewals'
+    )
+
+    objects = UserMembershipQuerySet.as_manager()
 
     class Meta:
         db_table = 'user_memberships'
