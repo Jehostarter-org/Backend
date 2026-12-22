@@ -1,0 +1,14 @@
+{
+  "name": "jehostarter-backend-tooling",
+  "private": true,
+  "description": "Git commit-message tooling only. The service itself is Python.",
+  "scripts": {
+    "prepare": "husky",
+    "commitlint": "commitlint --edit"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
+    "husky": "^9.1.7"
+  }
+}
