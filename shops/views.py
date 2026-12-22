@@ -34,6 +34,8 @@ from .serializers import (
     AdminListingListItemSerializer, OrderSerializer, InstallmentScheduleSerializer,
 )
 
+from memberships.access import country_filter, require_country_access
+
 # Default search radius
 DEFAULT_RADIUS_KM = 50
 
@@ -59,13 +61,11 @@ def _point_from_user(user):
 
 def _country_scope_filter(user):
     """
-    Returns a Q filter to scope listings/shops to the user's country.
-    Gold members can see all countries; everyone else sees only their own.
-    Unauthenticated users see all.
+    Limits listings to the countries the user's plan covers: their own country, plus
+    their destination country with Gold (memberships.access). Unauthenticated users
+    are not limited.
     """
-    if user and user.is_authenticated and user.membership_plan != 'gold' and user.current_country:
-        return Q(shop__country_code=user.current_country)
-    return Q()
+    return country_filter(user, 'shop__country_code')
 
 
 def _nearby_shop_ids(user_point, radius_km=DEFAULT_RADIUS_KM):
@@ -108,6 +108,13 @@ class ShopDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset           = Shop.objects.all()
     serializer_class   = ShopSerializer
     permission_classes = [permissions.IsAuthenticatedOrReadOnly, IsShopOwnerOrReadOnly]
+
+    def get_object(self):
+        shop = super().get_object()
+        user = self.request.user
+        if user.is_authenticated and shop.owner_id != user.id:
+            require_country_access(user, shop.country_code)
+        return shop
 
 
 class MyShopView(generics.RetrieveAPIView):
@@ -155,11 +162,8 @@ class NearbyShopsView(generics.ListAPIView):
         else:
             point = _point_from_user(user)
 
-        base_qs = Shop.objects.filter(is_active=True)
-
-        # Non-gold members can only see shops in their own country
-        if user.membership_plan != 'gold' and user.current_country:
-            base_qs = base_qs.filter(country_code=user.current_country)
+        # Only shops in countries the user's plan covers (own country; plus destination with Gold)
+        base_qs = Shop.objects.filter(is_active=True).filter(country_filter(user, 'country_code'))
 
         if point:
             qs = base_qs.filter(
@@ -168,8 +172,7 @@ class NearbyShopsView(generics.ListAPIView):
                 distance=Distance('location', point)
             ).order_by('distance')
         else:
-            countries = [c for c in [user.current_country, user.destination_country] if c]
-            qs = base_qs.filter(country_code__in=countries) if countries else base_qs
+            qs = base_qs
 
         qs = qs.select_related('owner').prefetch_related('approval_request')
         serializer = self.get_serializer(qs, many=True)
@@ -209,9 +212,12 @@ class ShopListingListCreateView(generics.ListCreateAPIView):
         if subcategory:
             qs = qs.filter(subcategory__iexact=subcategory)
 
+        # Never show countries outside the user's plan, whichever way they browse.
+        qs = qs.filter(_country_scope_filter(user))
+
         country = request.query_params.get('country')
         if country:
-            return qs.filter(shop__country_code=country)
+            return qs.filter(shop__country_code__iexact=country)
 
         lat = request.query_params.get('lat')
         lon = request.query_params.get('lon')
@@ -222,8 +228,6 @@ class ShopListingListCreateView(generics.ListCreateAPIView):
                 return qs.filter(shop__id__in=shop_ids)
             except (ValueError, TypeError):
                 pass
-
-        qs = qs.filter(_country_scope_filter(user))
 
         return qs
 
@@ -346,6 +350,13 @@ class ShopListingDetailView(generics.RetrieveUpdateDestroyAPIView):
     permission_classes = [permissions.IsAuthenticatedOrReadOnly, IsListingOwnerOrReadOnly]
     parser_classes     = [MultiPartParser, FormParser, JSONParser]
 
+    def get_object(self):
+        listing = super().get_object()
+        user = self.request.user
+        if user.is_authenticated and listing.shop.owner_id != user.id:
+            require_country_access(user, listing.shop.country_code)
+        return listing
+
 
 BOOST_PLAN_PRICES = {
     7: Decimal("5.00"),
@@ -444,8 +455,7 @@ class BoostListingView(APIView):
 
 class BoostedListingsView(generics.ListAPIView):
     """
-    Boosted listings — non-gold members see only their country's boosted listings,
-    gold members see all.
+    Boosted listings in the countries the user's plan covers.
     """
     serializer_class   = ShopListingSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -957,6 +967,9 @@ class CreateOrderView(APIView):
 
         if listing.shop.owner == request.user:
             return Response({'detail': 'You cannot purchase items from your own shop.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Buying from another country needs that country on the user's plan.
+        require_country_access(request.user, listing.shop.country_code)
 
         if not _shop_can_receive_payouts(listing.shop):
             return Response(

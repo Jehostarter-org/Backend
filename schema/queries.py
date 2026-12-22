@@ -22,6 +22,7 @@ from community.models import Community, Post
 from shops.models import ShopListing
 from services.models import ServiceRequest, MigrationSpecialist
 from memberships.models import MembershipPlan, UserMembership
+from memberships.access import allowed_countries, country_filter
 
 
 def haversine_distance_km(lat1, lon1, lat2, lon2) -> float:
@@ -164,22 +165,11 @@ class Query:
                 is_deleted=False,
             ).select_related('shop', 'category')
 
-            # Membership-based country visibility
-            if user.is_authenticated:
-                plan = user.membership_plan
-                if plan == 'gold':
-                    if country_code:
-                        qs = qs.filter(shop__country_code=country_code)
-                    else:
-                        qs = qs.filter(shop__country_code=user.current_country)
-                else:
-                    allowed = [user.current_country]
-                    if (user.destination_country
-                            and user.destination_country != user.current_country):
-                        allowed.append(user.destination_country)
-                    qs = qs.filter(shop__country_code__in=[c for c in allowed if c])
-            elif country_code:
-                qs = qs.filter(shop__country_code=country_code)
+            # Plan-based country visibility: own country, plus destination with Gold
+            # (memberships.access). A requested country only narrows within that.
+            qs = qs.filter(country_filter(user, 'shop__country_code'))
+            if country_code:
+                qs = qs.filter(shop__country_code__iexact=country_code)
 
             # Proximity filter
             browsing_current = (
@@ -253,13 +243,22 @@ class Query:
         country_code: Optional[str] = None,
     ) -> list[MigrationSpecialistType]:
 
+        user = info.context.request.user
+
         @sync_to_async
         def fetch():
             qs = MigrationSpecialist.objects.filter(
                 is_verified=True, is_available=True
             )
+            # Only specialists serving a country the user's plan covers.
+            allowed = allowed_countries(user)
+            if allowed is not None:
+                served = Q()
+                for code in allowed:
+                    served |= Q(countries_served__contains=[code])
+                qs = qs.filter(served)
             if country_code:
-                qs = qs.filter(countries_served__contains=[country_code])
+                qs = qs.filter(countries_served__contains=[country_code.upper()])
             return list(qs.select_related('user'))
 
         return await fetch()
