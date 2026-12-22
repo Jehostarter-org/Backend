@@ -113,11 +113,13 @@ def test_service_request_serializer_marks_price_currency_status_read_only():
 def test_service_hold_ignores_client_amount_and_uses_hold_client_secret():
     """Bug 4 + Phase A4: Hold uses sr.price and returns hold_resp['client_secret']."""
     factory = APIRequestFactory()
-    user = MagicMock(id="01REQ_00000000000000000000", stripe_customer_id="cus_1", is_authenticated=True, is_staff=False)
+    user = MagicMock(id="01REQ_00000000000000000000", stripe_customer_id="cus_1", is_authenticated=True, is_staff=False,
+                     current_country="AU", destination_country="", membership_plan="free")
     sr = MagicMock(
         id="01SR_1",
         requester=user,
         service_type="airport_pickup",
+        country_code="AU",
         status="accepted",
         payment_status="unpaid",
         price=Decimal("85.00"),

@@ -286,8 +286,10 @@ class TestScenarioB_ShopInstallments:
 
     def test_create_installment_order_with_setup_intent(self):
         factory = APIRequestFactory()
-        buyer_user = MagicMock(is_authenticated=True, email="buyer@shop.com", id=10, stripe_customer_id="cus_buyer_shop")
-        shop = MagicMock(id=1, name="Electronics Shop", owner=MagicMock(id=99), stripe_account_id="acct_seller42", stripe_onboarding_completed=True)
+        buyer_user = MagicMock(is_authenticated=True, email="buyer@shop.com", id=10, stripe_customer_id="cus_buyer_shop",
+                               current_country="AU", destination_country="", membership_plan="free")
+        shop = MagicMock(id=1, name="Electronics Shop", owner=MagicMock(id=99), stripe_account_id="acct_seller42", stripe_onboarding_completed=True,
+                         country_code="AU")
         listing = MagicMock(id="list_123", shop=shop, price=Decimal("1000.00"), currency="USD", is_available=True)
 
         order_mock = MagicMock(

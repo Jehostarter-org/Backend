@@ -35,6 +35,7 @@ from .serializers import (
     ImmigrationOfficerSerializer,
 )
 from notifications.models import Notification
+from memberships.access import country_filter, require_country_access
 
 logger = logging.getLogger(__name__)
 
@@ -445,6 +446,10 @@ class ServiceRequestListCreateView(generics.ListCreateAPIView):
         ).select_related('provider').prefetch_related('airport_pickup_details').order_by('-created_at')
 
     def perform_create(self, serializer):
+        # A service can only be booked in a country the user's plan covers: their own
+        # country, plus their destination country with Gold. Airport pickups count as
+        # the airport's country.
+        require_country_access(self.request.user, serializer.validated_data.get('country_code'))
         sr = serializer.save(requester=self.request.user)
         # Fall back to user's profile city if the payload didn't include one.
         # Airport pickups are excluded: those are routed by the AIRPORT's country,
@@ -485,6 +490,12 @@ class ServiceRequestDetailView(generics.RetrieveUpdateAPIView):
 
     def get_queryset(self):
         return ServiceRequest.objects.filter(requester=self.request.user)
+
+    def perform_update(self, serializer):
+        # Moving a request to another country needs that country on the user's plan.
+        if 'country_code' in serializer.validated_data:
+            require_country_access(self.request.user, serializer.validated_data['country_code'])
+        serializer.save()
 
 
 class DriverServiceRequestDetailView(generics.RetrieveAPIView):
@@ -1175,6 +1186,7 @@ class PropertyDetailView(generics.RetrieveUpdateDestroyAPIView):
         if obj.owner == user:
             return obj
         if self.request.method in permissions.SAFE_METHODS and obj.is_published and obj.status == 'published':
+            require_country_access(user, obj.country)
             return obj
         self.permission_denied(self.request, message='Property not found.')
 
@@ -1278,7 +1290,9 @@ class PropertySearchView(APIView):
     def post(self, request):
         filters = request.data
 
-        queryset = Property.objects.filter(is_published=True, status='published')
+        queryset = Property.objects.filter(is_published=True, status='published').filter(
+            country_filter(request.user, 'country')
+        )
 
         # ── Location (the only filter that matters) ──────────────────────
         city = filters.get('city', '').strip()
@@ -1326,7 +1340,7 @@ class AvailableChaperonesView(generics.ListAPIView):
             service_type='chaperone',
             is_active=True,
             approval_status='approved',
-        ).select_related('user')
+        ).filter(country_filter(self.request.user, 'country_code')).select_related('user')
 
         city = self.request.query_params.get('city')
         country_code = self.request.query_params.get('country_code')
@@ -1359,7 +1373,7 @@ class ImmigrationOfficersView(generics.ListAPIView):
             is_immigration_officer=True,
             is_active=True,
             approval_status='approved',
-        ).select_related('user').order_by('first_name', 'last_name')
+        ).filter(country_filter(self.request.user, 'country_code')).select_related('user').order_by('first_name', 'last_name')
 
 
 class BroadcastChaperoneServiceView(APIView):
@@ -1374,6 +1388,7 @@ class BroadcastChaperoneServiceView(APIView):
 
     def post(self, request, pk):
         sr = get_object_or_404(ServiceRequest, pk=pk, requester=request.user, service_type='chaperone')
+        require_country_access(request.user, sr.country_code)
 
         if sr.status != 'pending':
             return Response(
@@ -1492,6 +1507,7 @@ class BroadcastServiceView(APIView):
 
     def post(self, request, pk):
         sr = get_object_or_404(ServiceRequest, pk=pk, requester=request.user)
+        require_country_access(request.user, sr.country_code)
 
         if sr.status != 'pending':
             return Response(
@@ -1718,6 +1734,9 @@ class ServiceRequestPaymentHoldView(APIView):
             requester = getattr(sr, 'requester', getattr(sr, 'user', None))
             if requester != request.user and not request.user.is_staff:
                 return Response({'detail': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+            # e.g. booked with Gold for the destination country, and Gold has since expired.
+            if not request.user.is_staff:
+                require_country_access(request.user, sr.country_code)
 
             if sr.status == 'completed' or sr.payment_status == 'captured':
                 return Response({'detail': 'Cannot place a hold on a completed or captured service request.'}, status=status.HTTP_400_BAD_REQUEST)
