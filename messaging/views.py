@@ -69,6 +69,15 @@ class StartConversationView(generics.GenericAPIView):
             )
             recipient_id = listing.shop.owner_id
 
+        # A shop on hold (it owes a refund) takes no new buyers, by chat or otherwise.
+        if data.get('linked_object_type') == 'shop_listing' and data.get('linked_object_id'):
+            from shops.models import ShopListing
+            if ShopListing.objects.filter(pk=data.get('linked_object_id'), shop__on_hold=True).exists():
+                return Response(
+                    {'detail': "This shop is on hold until it repays a refund it owes, so it can't be contacted about its items right now.", 'code': 'shop_on_hold'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
         recipient = User.objects.filter(pk=recipient_id).first()
         if not recipient:
             return Response(

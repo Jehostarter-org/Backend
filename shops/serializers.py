@@ -172,7 +172,17 @@ class ShopSerializer(serializers.ModelSerializer):
             'id', 'owner', 'owner_username', 'name', 'description',
             'country_code', 'city', 'currency', 'logo', 'banner',
             'whatsapp', 'website', 'is_active', 'is_verified', 'listings_count', 'created_at',
+            'on_hold', 'hold_reason',
         ]
+        read_only_fields = ['on_hold', 'hold_reason']
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        # Why a shop is on hold (money owed) is only for its owner and staff
+        user = getattr(self.context.get('request'), 'user', None)
+        if not (user and user.is_authenticated and (user.id == obj.owner_id or user.is_staff)):
+            data.pop('hold_reason', None)
+        return data
 
     def get_is_verified(self, obj):
         try:
@@ -376,7 +386,8 @@ class InstallmentScheduleSerializer(serializers.ModelSerializer):
         model = InstallmentSchedule
         fields = [
             'id', 'installment_number', 'amount', 'platform_fee_amount',
-            'seller_amount', 'due_date', 'status', 'payment_id', 'paid_at', 'created_at',
+            'seller_amount', 'due_date', 'status', 'paid_at', 'attempts',
+            'refunded_amount', 'created_at',
         ]
 
 
@@ -384,14 +395,43 @@ class OrderSerializer(serializers.ModelSerializer):
     installments = InstallmentScheduleSerializer(many=True, read_only=True)
     listing_title = serializers.ReadOnlyField(source='listing.title')
     shop_name = serializers.ReadOnlyField(source='shop.name')
+    buyer_username = serializers.ReadOnlyField(source='buyer.username')
+    my_role = serializers.SerializerMethodField()
+    cancel_preview = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
+        # Stripe customer / card / transfer ids stay server-side: the seller can read this too.
         fields = [
-            'id', 'buyer', 'shop', 'shop_name', 'listing', 'listing_title',
-            'total_price', 'currency', 'payment_type', 'status',
-            'stripe_customer_id', 'stripe_payment_method_id', 'transfer_group',
-            'rejection_reason', 'installments', 'created_at', 'updated_at',
+            'id', 'buyer', 'buyer_username', 'shop', 'shop_name', 'listing', 'listing_title',
+            'total_price', 'currency', 'payment_type', 'plan', 'fee_percent', 'status',
+            'rejection_reason', 'installments', 'collected_at',
+            'cancelled_by', 'cancel_reason', 'cancelled_at', 'cancellation_fee',
+            'refund_amount', 'refunded_at', 'seller_owed_amount', 'seller_owed_since',
+            'my_role', 'cancel_preview', 'created_at', 'updated_at',
         ]
-        read_only_fields = ['buyer', 'status', 'created_at', 'updated_at']
+        read_only_fields = fields
+
+    def _user(self):
+        request = self.context.get('request')
+        return getattr(request, 'user', None)
+
+    def get_my_role(self, obj):
+        user = self._user()
+        if not user or not user.is_authenticated:
+            return None
+        if obj.buyer_id == user.id:
+            return 'buyer'
+        if obj.shop.owner_id == user.id:
+            return 'seller'
+        return 'admin' if user.is_staff else None
+
+    def get_cancel_preview(self, obj):
+        """What the buyer would get back if this user cancelled now (None if they can't)."""
+        from .instalments import CANCELLABLE, refund_preview
+        role = self.get_my_role(obj)
+        if role is None or obj.status not in CANCELLABLE:
+            return None
+        preview = refund_preview(obj, 'buyer' if role == 'buyer' else role)
+        return {k: str(v) for k, v in preview.items()}
 
