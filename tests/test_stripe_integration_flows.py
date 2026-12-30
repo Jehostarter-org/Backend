@@ -152,6 +152,8 @@ class TestScenarioA_ChaperoneEscort:
             id=101,
             requester=user,
             service_type="chaperone",
+            # Booked before hourly chaperone pricing (no rates on the booking): old flat-price flow.
+            chaperone_details=None,
             price=Decimal("120.00"),
             total_price=Decimal("120.00"),
             currency="USD",
@@ -195,6 +197,8 @@ class TestScenarioA_ChaperoneEscort:
         service_request = MagicMock(
             id=101,
             service_type="chaperone",
+            # Booked before hourly chaperone pricing (no rates on the booking): old flat-price flow.
+            chaperone_details=None,
             provider=provider_user,
             price=Decimal("120.00"),
             total_price=Decimal("120.00"),
@@ -249,6 +253,8 @@ class TestScenarioA_ChaperoneEscort:
             id=101,
             requester=buyer_user,
             service_type="chaperone",
+            # Booked before hourly chaperone pricing (no rates on the booking): old flat-price flow.
+            chaperone_details=None,
             status="accepted",
             payment_id="pay_hold_123",
             payment_status="authorized",

@@ -228,8 +228,65 @@ class ChaperoneService(models.Model):
     estimated_service_time_min = models.IntegerField(null=True, blank=True, default=30,
                                                      help_text="Estimated time to complete service in minutes")
 
+    # ── Hourly pricing (see services/chaperone_pricing.py) ───────────────
+    # What the customer booked.
+    expected_hours = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    is_full_day    = models.BooleanField(default=False)
+    # Rates copied from ChaperoneRate when the booking was made, so later rate
+    # changes don't alter an existing booking.
+    hourly_rate        = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    per_km_rate        = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    commission_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    min_hours          = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    full_day_hours     = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    hold_amount        = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True,
+                                             help_text="Amount held on the customer's card (the most that can be charged)")
+    # What actually happened, recorded by the chaperone.
+    started_at     = models.DateTimeField(null=True, blank=True)
+    finished_at    = models.DateTimeField(null=True, blank=True)
+    billed_minutes = models.PositiveIntegerField(null=True, blank=True)
+    km_driven      = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True,
+                                         help_text="Total km for the whole trip, entered by the chaperone")
+    work_summary   = models.TextField(blank=True)
+    hours_amount   = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    km_amount      = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+
     class Meta:
         db_table = 'chaperone_services'
+
+
+class ChaperoneRate(models.Model):
+    """
+    Chaperone price list, one row per country, edited in Django admin.
+    Customers pay hours × hourly_rate + km × per_km_rate; Jehostarter keeps
+    commission_percent of that; tips go 100% to the chaperone.
+    Countries without an active row can't book a chaperone.
+    """
+    country_code       = models.CharField(max_length=2, unique=True)
+    currency           = models.CharField(max_length=3)
+    hourly_rate        = models.DecimalField(max_digits=10, decimal_places=2)
+    per_km_rate        = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    commission_percent = models.DecimalField(max_digits=5, decimal_places=2, default=20)
+    min_hours          = models.DecimalField(max_digits=5, decimal_places=2, default=1,
+                                             help_text="Minimum hours charged per booking")
+    full_day_hours     = models.DecimalField(max_digits=5, decimal_places=2, default=8)
+    max_services_per_booking = models.PositiveSmallIntegerField(
+        default=2, help_text="More services than this need a full-day booking")
+    hold_buffer_hours  = models.DecimalField(max_digits=5, decimal_places=2, default=1,
+                                             help_text="Extra hours held on the card on top of the expected hours")
+    hold_travel_km     = models.DecimalField(max_digits=8, decimal_places=2, default=30,
+                                             help_text="Km of petrol held on the card")
+    max_advance_days   = models.PositiveSmallIntegerField(
+        default=6, help_text="How far ahead a booking can be made (card holds last 7 days)")
+    is_active          = models.BooleanField(default=True)
+    updated_at         = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'chaperone_rates'
+        ordering = ['country_code']
+
+    def __str__(self):
+        return f"{self.country_code}: {self.currency} {self.hourly_rate}/h, {self.per_km_rate}/km"
 
 
 class TemporaryHousing(models.Model):
