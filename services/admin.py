@@ -404,6 +404,22 @@ class ChaperoneServiceAdmin(admin.ModelAdmin):
     status_badge.short_description = 'Status'
 
 
+@admin.register(models.ChaperoneRate)
+class ChaperoneRateAdmin(admin.ModelAdmin):
+    """Chaperone price list per country. Changes apply to new bookings only."""
+    list_display = ('country_code', 'currency', 'hourly_rate', 'per_km_rate',
+                    'commission_percent', 'min_hours', 'full_day_hours', 'is_active', 'updated_at')
+    list_filter = ('is_active',)
+    fieldsets = (
+        ('Country', {'fields': ('country_code', 'currency', 'is_active')}),
+        ('Prices', {'fields': ('hourly_rate', 'per_km_rate', 'commission_percent')}),
+        ('Booking rules', {'fields': ('min_hours', 'full_day_hours', 'max_services_per_booking', 'max_advance_days')}),
+        ('Card hold', {'fields': ('hold_buffer_hours', 'hold_travel_km'),
+                       'description': 'The amount held on the card is (expected hours + buffer) x hourly rate '
+                                      '+ travel km x per-km rate. The final charge can never be more than this.'}),
+    )
+
+
 @admin.register(models.TemporaryHousing)
 class TemporaryHousingAdmin(admin.ModelAdmin):
     list_display = [

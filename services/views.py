@@ -25,7 +25,7 @@ from .models import (
     ServiceRequest, ServiceReview, AirportPickup,
     HomeInspection, ChaperoneService, ServiceProviderProfile,
     MigrationSpecialistApplication, DistanceCalculationLog,
-    Property, PropertyImage,
+    Property, PropertyImage, ChaperoneRate,
 )
 from .serializers import (
     ServiceRequestSerializer, ServiceReviewSerializer,
@@ -36,6 +36,8 @@ from .serializers import (
 )
 from notifications.models import Notification
 from memberships.access import country_filter, require_country_access
+from . import chaperone_pricing
+from .chaperone_pricing import ChaperonePricingError
 
 logger = logging.getLogger(__name__)
 
@@ -450,7 +452,36 @@ class ServiceRequestListCreateView(generics.ListCreateAPIView):
         # country, plus their destination country with Gold. Airport pickups count as
         # the airport's country.
         require_country_access(self.request.user, serializer.validated_data.get('country_code'))
-        sr = serializer.save(requester=self.request.user)
+
+        # Chaperones are priced by the hour from the country's ChaperoneRate; the
+        # price set here is the amount held on the card (the most that can be charged).
+        chaperone_quote = chaperone_rate = None
+        if serializer.validated_data.get('service_type') == 'chaperone':
+            details = serializer.validated_data.get('chaperone_details') or {}
+            if not details:
+                raise ChaperonePricingError('Chaperone booking details are required.', 'details_required')
+            chaperone_rate = chaperone_pricing.get_rate(serializer.validated_data.get('country_code'))
+            is_full_day = bool(details.get('is_full_day'))
+            chaperone_pricing.validate_booking(
+                chaperone_rate, details.get('help_type'), is_full_day,
+                serializer.validated_data.get('scheduled_at'),
+            )
+            chaperone_quote = chaperone_pricing.quote(
+                chaperone_rate, details.get('expected_hours'), is_full_day,
+            )
+
+        if chaperone_quote:
+            with transaction.atomic():
+                sr = serializer.save(
+                    requester=self.request.user,
+                    price=chaperone_quote.hold_amount,
+                    currency=chaperone_quote.currency,
+                )
+                cd = sr.chaperone_details
+                chaperone_pricing.apply_quote(cd, chaperone_quote, chaperone_rate)
+                cd.save()
+        else:
+            sr = serializer.save(requester=self.request.user)
         # Fall back to user's profile city if the payload didn't include one.
         # Airport pickups are excluded: those are routed by the AIRPORT's country,
         # so the rider's home city must not be injected (it would mis-target drivers).
@@ -687,6 +718,35 @@ class AvailableServicesView(generics.ListAPIView):
         ).exclude(requester=user).select_related('requester')
 
 
+class ChaperoneQuoteView(APIView):
+    """
+    GET /api/services/chaperone/quote/?hours=3            (or ?full_day=1)
+        optional &country=AU (defaults to the user's current country)
+
+    Price estimate for a chaperone booking, shown before the customer books:
+    the hours estimate and the amount that will be held on their card.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        country = (request.query_params.get('country') or request.user.current_country or '').upper()
+        if not country:
+            raise ChaperonePricingError('Set your current country to see chaperone prices.', 'country_required')
+        require_country_access(request.user, country)
+        rate = chaperone_pricing.get_rate(country)
+        full_day = str(request.query_params.get('full_day', '')).lower() in ('1', 'true', 'yes')
+        q = chaperone_pricing.quote(rate, request.query_params.get('hours'), full_day)
+        data = q.as_dict()
+        data.update({
+            'min_hours': str(rate.min_hours),
+            'full_day_hours': str(rate.full_day_hours),
+            'max_services_per_booking': rate.max_services_per_booking,
+            'max_advance_days': rate.max_advance_days,
+            'hold_buffer_hours': str(rate.hold_buffer_hours),
+        })
+        return Response(data)
+
+
 class ClaimServiceView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -846,6 +906,41 @@ class UpdateTripStatusView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+            # Chaperones are paid by the hour: the clock starts when the chaperone
+            # starts the service, and the final charge is worked out when they finish.
+            chaperone_final = None
+            if sr.service_type == 'chaperone':
+                cd = getattr(sr, 'chaperone_details', None)
+                if cd is None or cd.hourly_rate is None:
+                    cd = None  # booked before hourly pricing: keep the old flow
+                if cd is not None and new_status == 'in_progress':
+                    if sr.payment_status not in ('authorized', 'held'):
+                        return Response(
+                            {'detail': "The customer's payment hasn't been held yet, so the service can't start.",
+                             'code': 'payment_not_held'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if cd.started_at is None:
+                        cd.started_at = timezone.now()
+                        cd.save(update_fields=['started_at'])
+                elif cd is not None and mapped_status == 'completed':
+                    if cd.started_at is None:
+                        return Response(
+                            {'detail': 'Start the service before finishing it.', 'code': 'not_started'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    km = chaperone_pricing.parse_km(request.data.get('km_driven'))
+                    finished = timezone.now()
+                    chaperone_final = chaperone_pricing.final_charge(cd, finished, km)
+                    cd.finished_at = finished
+                    cd.km_driven = km
+                    cd.work_summary = (request.data.get('work_summary') or '').strip()[:2000]
+                    cd.billed_minutes = chaperone_final.billed_minutes
+                    cd.hours_amount = chaperone_final.hours_amount
+                    cd.km_amount = chaperone_final.km_amount
+                    cd.save()
+                    sr.price = chaperone_final.total
+
             sr.status = mapped_status
             if notes:
                 sr.notes = f"{sr.notes}\n{notes}".strip() if sr.notes else notes
@@ -858,8 +953,12 @@ class UpdateTripStatusView(APIView):
                 raw_amount = server_amount or sr.price or Decimal("0.00")
                 final_amount = Decimal(str(raw_amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 if final_amount > Decimal("0.00"):
-                    # 15% platform commission deduction
-                    platform_fee = (final_amount * Decimal("0.15")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    if chaperone_final is not None:
+                        # Country commission (20% in Australia) on hours and petrol.
+                        platform_fee = chaperone_final.platform_fee
+                    else:
+                        # 15% platform commission deduction
+                        platform_fee = (final_amount * Decimal("0.15")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     provider_payout = final_amount - platform_fee
                     try:
                         payment_client.capture_payment(
@@ -927,6 +1026,19 @@ class UpdateTripStatusView(APIView):
         }
         if payout_transferred is not None:
             resp_data['payout_transferred'] = payout_transferred
+        if sr.service_type == 'chaperone' and getattr(sr, 'chaperone_details', None) is not None:
+            cd = sr.chaperone_details
+            resp_data['chaperone'] = {
+                'started_at': cd.started_at,
+                'finished_at': cd.finished_at,
+                'billed_minutes': cd.billed_minutes,
+                'km_driven': str(cd.km_driven) if cd.km_driven is not None else None,
+                'hours_amount': str(cd.hours_amount) if cd.hours_amount is not None else None,
+                'km_amount': str(cd.km_amount) if cd.km_amount is not None else None,
+                'charged': str(sr.price) if sr.price is not None else None,
+                'hold_amount': str(cd.hold_amount) if cd.hold_amount is not None else None,
+                'capped_at_hold': bool(chaperone_final and chaperone_final.capped),
+            }
         return Response(resp_data, status=status.HTTP_200_OK)
 
 

@@ -32,6 +32,7 @@ from .views import (
     DeletePropertyImageView,
     PropertySearchView,
     AvailableChaperonesView,
+    ChaperoneQuoteView,
     BroadcastChaperoneServiceView,
     ImmigrationOfficersView,
     AdminProviderPendingApprovalsView,
@@ -110,6 +111,7 @@ urlpatterns = [
     path('admin/providers/<str:pk>/process-approval/', AdminProcessProviderApprovalView.as_view(), name='admin_process_provider_approval'),
 
     # ── Chaperone Endpoints ───────────────────────────────────────────────────
+    path('chaperone/quote/', ChaperoneQuoteView.as_view(), name='chaperone_quote'),
     path('chaperones/available/', AvailableChaperonesView.as_view(), name='available_chaperones'),
     path('<str:pk>/broadcast-chaperone/', BroadcastChaperoneServiceView.as_view(), name='broadcast_chaperone'),
 
