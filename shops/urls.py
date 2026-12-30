@@ -11,6 +11,7 @@ from .views import (
     AdminListingListView, AdminListingDeleteView,
     CreateOrderView, AttachOrderPaymentMethodView, MyOrdersView, OrderDetailView,
     AdminProcessOrderApprovalView, AdminOrderListView, ShopOrdersView, ShopStripeConnectOnboardingView, ShopStripeConnectStatusView,
+    CancelOrderView, ConfirmCollectionView, AdminMarkSellerRepaidView,
 )
 
 urlpatterns = [
@@ -64,9 +65,12 @@ urlpatterns = [
     path('orders/my/', MyOrdersView.as_view(), name='my_orders'),
     path('orders/shop/', ShopOrdersView.as_view(), name='shop_orders'),
     path('orders/<str:pk>/payment-method/', AttachOrderPaymentMethodView.as_view(), name='attach_order_payment_method'),
+    path('orders/<str:pk>/cancel/', CancelOrderView.as_view(), name='cancel_order'),
+    path('orders/<str:pk>/confirm-collection/', ConfirmCollectionView.as_view(), name='confirm_order_collection'),
     path('orders/<str:pk>/', OrderDetailView.as_view(), name='order_detail'),
     path('admin/orders/', AdminOrderListView.as_view(), name='admin_orders_list'),
     path('admin/orders/<str:pk>/process-approval/', AdminProcessOrderApprovalView.as_view(), name='admin_process_order_approval'),
+    path('admin/orders/<str:pk>/seller-repaid/', AdminMarkSellerRepaidView.as_view(), name='admin_order_seller_repaid'),
 
     # ── Seller Stripe Connect Onboarding ─────────────────────────────────────
     path('stripe-connect/status/', ShopStripeConnectStatusView.as_view(), name='shop_stripe_connect_status'),

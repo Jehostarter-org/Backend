@@ -56,6 +56,12 @@ class Shop(models.Model):
     stripe_account_id = models.CharField(max_length=100, blank=True, help_text="Stripe Connect account ID")
     stripe_onboarding_completed = models.BooleanField(default=False)
 
+    # Set when the seller owes money back for a refund and hasn't repaid it in time.
+    # A shop on hold has its listings hidden and can't take new instalment orders.
+    on_hold = models.BooleanField(default=False)
+    hold_reason = models.CharField(max_length=255, blank=True)
+    held_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -303,8 +309,11 @@ class Order(models.Model):
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
         ('in_fulfillment', 'In Fulfillment'),
+        ('ready_for_collection', 'Ready for collection'),
         ('completed', 'Completed'),
         ('cancelled', 'Cancelled'),
+        ('refund_pending', 'Refund waiting for seller'),
+        ('refunded', 'Refunded'),
     ]
 
     buyer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='shop_orders')
@@ -320,6 +329,24 @@ class Order(models.Model):
     stripe_payment_method_id = models.CharField(max_length=100, blank=True)
     transfer_group = models.CharField(max_length=100, blank=True)
     rejection_reason = models.TextField(blank=True)
+
+    # Instalment plan and Jehostarter's fee (percent of each instalment, taken from the seller's share)
+    PLAN = [('weekly', 'Weekly'), ('monthly', 'Monthly')]
+    plan = models.CharField(max_length=10, choices=PLAN, blank=True)
+    fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+
+    # Collection and cancellation
+    collected_at = models.DateTimeField(null=True, blank=True)
+    CANCELLED_BY = [('buyer', 'Buyer'), ('seller', 'Seller'), ('missed_payment', 'Missed payment'), ('admin', 'Admin')]
+    cancelled_by = models.CharField(max_length=20, choices=CANCELLED_BY, blank=True)
+    cancel_reason = models.TextField(blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancellation_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    refund_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    refunded_at = models.DateTimeField(null=True, blank=True)
+    # Money the seller still has to give back before the buyer can be refunded
+    seller_owed_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    seller_owed_since = models.DateTimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -353,6 +380,14 @@ class InstallmentSchedule(models.Model):
 
     payment_id = models.CharField(max_length=26, blank=True)  # Payment ULID in microservice
     paid_at = models.DateTimeField(null=True, blank=True)
+    # Stripe transfer of the seller's share, and how much of it has been pulled back for a refund
+    transfer_id = models.CharField(max_length=100, blank=True)
+    reversed_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    refunded_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # Charge attempts for this instalment (retried daily until the retry window runs out)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    first_failed_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -361,3 +396,33 @@ class InstallmentSchedule(models.Model):
 
     def __str__(self):
         return f"Installment #{self.installment_number} for Order {self.order_id} ({self.status})"
+
+class MarketplaceSettings(models.Model):
+    """Instalment fees and refund rules, editable in Django admin. Only one row is used."""
+    weekly_fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=2,
+                                             help_text="Fee on each weekly instalment, taken from the seller's share")
+    monthly_fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=5,
+                                              help_text="Fee on each monthly instalment, taken from the seller's share")
+    weekly_installments = models.PositiveSmallIntegerField(default=4)
+    monthly_installments = models.PositiveSmallIntegerField(default=3)
+    cancellation_fee_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=0,
+        help_text="Kept from the amount paid when the buyer cancels or stops paying")
+    missed_payment_retry_days = models.PositiveSmallIntegerField(
+        default=3, help_text="Days to keep retrying a failed instalment before the order is cancelled")
+    seller_repay_days = models.PositiveSmallIntegerField(
+        default=7, help_text="Days a seller has to repay a refund before their shop goes on hold")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'marketplace_settings'
+        verbose_name = 'Marketplace settings'
+        verbose_name_plural = 'Marketplace settings'
+
+    def __str__(self):
+        return 'Marketplace settings'
+
+    @classmethod
+    def load(cls):
+        obj = cls.objects.order_by('id').first()
+        return obj or cls.objects.create()

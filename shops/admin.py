@@ -62,8 +62,8 @@ class SavedListingInline(admin.TabularInline):
 
 @admin.register(models.Shop)
 class ShopAdmin(gis_admin.GISModelAdmin):
-    list_display = ['name', 'owner_info', 'country_code', 'city', 'currency', 'is_active', 'listing_count', 'has_location']
-    list_filter = ['is_active', 'country_code', 'currency', 'created_at']
+    list_display = ['name', 'owner_info', 'country_code', 'city', 'currency', 'is_active', 'on_hold', 'listing_count', 'has_location']
+    list_filter = ['is_active', 'on_hold', 'country_code', 'currency', 'created_at']
     search_fields = ['name', 'owner__email', 'owner__username', 'city', 'country_code']
     raw_id_fields = ['owner']
     readonly_fields = ['id', 'created_at', 'updated_at', 'currency', 'latitude', 'longitude']
@@ -73,6 +73,10 @@ class ShopAdmin(gis_admin.GISModelAdmin):
     fieldsets = (
         ('Shop Information', {
             'fields': ('id', 'owner', 'name', 'description', 'is_active')
+        }),
+        ('Refund hold', {
+            'fields': ('on_hold', 'hold_reason', 'held_at'),
+            'description': 'Set automatically when the seller owes money for a refund. Untick to lift the hold.',
         }),
         ('Location Details', {
             'fields': ('country_code', 'city', 'state_province', 'location', 'latitude', 'longitude')
@@ -496,3 +500,49 @@ class ShopApprovalRequestAdmin(admin.ModelAdmin):
             approval_request.request_changes(request.user, "Please update the required information")
         self.message_user(request, f'Changes requested for {queryset.count()} shops.')
     request_changes.short_description = 'Request changes for selected shops'
+
+@admin.register(models.MarketplaceSettings)
+class MarketplaceSettingsAdmin(admin.ModelAdmin):
+    list_display = ('__str__', 'weekly_fee_percent', 'monthly_fee_percent', 'cancellation_fee_percent',
+                    'missed_payment_retry_days', 'seller_repay_days', 'updated_at')
+
+    def has_add_permission(self, request):
+        return not models.MarketplaceSettings.objects.exists()
+
+
+class InstallmentInline(admin.TabularInline):
+    model = models.InstallmentSchedule
+    extra = 0
+    can_delete = False
+    fields = ('installment_number', 'amount', 'platform_fee_amount', 'seller_amount', 'due_date', 'status',
+              'paid_at', 'attempts', 'last_error', 'reversed_amount', 'refunded_amount')
+    readonly_fields = fields
+
+
+@admin.register(models.Order)
+class OrderAdmin(admin.ModelAdmin):
+    list_display = ('id', 'listing', 'buyer', 'shop', 'plan', 'total_price', 'currency', 'status',
+                    'seller_owed_amount', 'created_at')
+    list_filter = ('status', 'plan', 'currency')
+    search_fields = ('id', 'buyer__username', 'buyer__email', 'shop__name', 'listing__title')
+    readonly_fields = [f.name for f in models.Order._meta.fields]
+    inlines = [InstallmentInline]
+    actions = ['mark_seller_repaid']
+
+    def has_add_permission(self, request):
+        return False
+
+    @admin.action(description="Seller repaid outside Stripe: refund the buyer now")
+    def mark_seller_repaid(self, request, queryset):
+        from django.db import transaction
+        from .instalments import InstalmentError, mark_seller_repaid
+        done = 0
+        for order_id in queryset.values_list('id', flat=True):
+            with transaction.atomic():
+                order = models.Order.objects.select_for_update().get(pk=order_id)
+                try:
+                    if mark_seller_repaid(order):
+                        done += 1
+                except InstalmentError as exc:
+                    self.message_user(request, f"{order_id}: {exc.detail}", level='warning')
+        self.message_user(request, f"{done} order(s) refunded to the buyer.")

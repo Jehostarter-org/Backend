@@ -348,6 +348,47 @@ class PaymentServiceClient:
             raise PaymentClientError(f"Payment service transfer error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
         return self._parse_json_response(res, "response")
 
+    def _post(self, url: str, payload: Dict[str, Any], context: str) -> Dict[str, Any]:
+        try:
+            res = requests.post(url, json=payload, headers=self._headers, timeout=self.timeout)
+        except requests.RequestException as e:
+            raise PaymentClientError(f"Payment service connection error: {str(e)}", status_code=503) from e
+        if not res.ok:
+            try:
+                detail = res.json().get("detail", res.text) if "application/json" in (res.headers.get("content-type") or "").lower() else res.text
+            except Exception:
+                detail = res.text
+            raise PaymentClientError(f"Payment service {context} error (HTTP {res.status_code}): {detail}", status_code=res.status_code, response_data=detail)
+        return self._parse_json_response(res, "response")
+
+    def refund_payment(
+        self,
+        payment_id: str,
+        amount: Optional[Decimal] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Refund (part of) the captured charge of a payment back to the customer's card."""
+        payload: Dict[str, Any] = {"reason": reason}
+        if amount is not None:
+            payload["amount"] = str(amount)
+        return self._post(f"{self.base_url}/payments/{payment_id}/refund/", payload, "refund")
+
+    def reverse_transfer(
+        self,
+        transfer_id: str,
+        amount: Optional[Decimal] = None,
+        currency: str = "USD",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Pull (part of) a transfer back from a connected account.
+
+        Raises PaymentClientError with status_code 409 when the account balance is too low.
+        """
+        payload: Dict[str, Any] = {"currency": str(currency).upper(), "metadata": metadata or {}}
+        if amount is not None:
+            payload["amount"] = str(amount)
+        return self._post(f"{self.base_url}/transfers/{transfer_id}/reverse/", payload, "transfer reversal")
+
     def create_setup_intent(
         self,
         customer_email: Optional[str] = None,
