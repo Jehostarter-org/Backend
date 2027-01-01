@@ -30,6 +30,7 @@ from .models import (
 from .serializers import (
     ServiceRequestSerializer, ServiceReviewSerializer,
     ServiceProviderProfileSerializer,
+    PublicProviderSerializer,
     MigrationSpecialistApplicationSerializer,
     PropertySerializer, PropertyCreateUpdateSerializer, PropertyImageSerializer,
     ImmigrationOfficerSerializer,
@@ -1444,7 +1445,7 @@ class AvailableChaperonesView(generics.ListAPIView):
     
     Lists all active chaperone providers for users to browse and book.
     """
-    serializer_class = ServiceProviderProfileSerializer
+    serializer_class = PublicProviderSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):

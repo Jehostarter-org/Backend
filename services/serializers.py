@@ -159,7 +159,6 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
             'rating': float(profile.rating),
             'total_trips': profile.total_trips,
             'phone': user.phone or '',
-            'emergency_contact': profile.emergency_contact or '',
             'is_verified': profile.approval_status == 'approved',
         }
 
@@ -262,6 +261,31 @@ class ServiceProviderProfileSerializer(serializers.ModelSerializer):
         if obj.first_name and obj.last_name:
             return f"{obj.first_name} {obj.last_name}"
         return obj.user.get_full_name() or obj.user.username
+
+
+class PublicProviderSerializer(serializers.ModelSerializer):
+    """What customers may see about a provider. ID, tax and SIM numbers,
+    contact details, addresses and documents stay with the provider and staff."""
+    full_name = serializers.SerializerMethodField()
+    is_verified = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ServiceProviderProfile
+        fields = [
+            'id', 'full_name', 'service_type', 'country_code', 'city', 'bio',
+            'profile_photo', 'rating', 'total_reviews', 'total_trips',
+            'is_available', 'offers_translation_service',
+            'offers_registration_service', 'is_verified',
+        ]
+        read_only_fields = fields
+
+    def get_full_name(self, obj):
+        if obj.first_name and obj.last_name:
+            return f"{obj.first_name} {obj.last_name}"
+        return obj.user.get_full_name() or obj.user.username
+
+    def get_is_verified(self, obj):
+        return obj.approval_status == 'approved'
 
 
 class ImmigrationOfficerSerializer(serializers.ModelSerializer):
