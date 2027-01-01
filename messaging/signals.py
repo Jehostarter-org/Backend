@@ -24,7 +24,7 @@ def notify_recipient_on_new_message(sender, instance, created, **kwargs):
     # customer should be surfaced as a support message notification.
     is_support    = conversation.is_support()
     notif_type    = 'support_message' if is_support else 'direct_message'
-    link          = '/support/' if is_support else f'/messages/{conversation.id}/'
+    link          = conversation.notification_link()
     title         = 'New support message' if is_support else f'New message from {sender_name}'
 
     try:
@@ -49,6 +49,12 @@ def notify_recipient_on_new_message(sender, instance, created, **kwargs):
             {
                 'type': 'new_notification',
                 'payload': {
+                    # Same keys every other notification uses (the web app reads
+                    # notification_id / type / created_at) …
+                    'notification_id':   str(notif.id),
+                    'type':              notif_type,
+                    'created_at':        notif.created_at.isoformat(),
+                    # … plus the older keys, kept for existing listeners.
                     'id':                str(notif.id),
                     'notification_type': notif_type,
                     'title':             notif.title,
