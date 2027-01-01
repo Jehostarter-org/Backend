@@ -284,10 +284,12 @@ REST_FRAMEWORK = {
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 20,
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'EXCEPTION_HANDLER': 'utils.exception_handler.exception_handler',
     'DEFAULT_THROTTLE_RATES': {
         'signup': '3/hour',
         'login': '10/min',
-        'forgot_password': '3/hour',
+        'forgot_password': '10/hour',
+        'forgot_password_email': '3/hour',
         'resend_verification': '3/hour',
     },
     # Use Redis for throttle cache (shared across workers)
