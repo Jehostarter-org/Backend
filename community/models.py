@@ -19,12 +19,20 @@ class Community(models.Model):
     name         = models.CharField(max_length=200)
     slug         = models.SlugField(unique=True, max_length=220)
     description  = models.TextField()
-    creator      = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='created_communities')
+    # SET_NULL: the group and its members stay if the creator's account is deleted.
+    creator      = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='created_communities')
     country_code = models.CharField(max_length=2, blank=True)
     visibility   = models.CharField(max_length=10, choices=VISIBILITY, default='public')
     require_approval = models.BooleanField(default=False, help_text='Require admin approval for new members')
     cover_image  = models.ImageField(upload_to='community_attachments/', null=True, blank=True)
+    # Deleting a group switches it off (is_active=False) instead of erasing
+    # it, so its messages and posts can be restored.
     is_active    = models.BooleanField(default=True)
+    deleted_at   = models.DateTimeField(null=True, blank=True)
+    deleted_by   = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='deleted_communities',
+    )
     purpose      = models.TextField(blank=True)
     rules        = models.TextField(blank=True)
     member_count = models.PositiveIntegerField(default=0)
@@ -108,7 +116,8 @@ class Post(models.Model):
     ]
 
     community       = models.ForeignKey(Community, on_delete=models.CASCADE, related_name='posts')
-    author          = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='posts')
+    # SET_NULL: deleting an account keeps its posts, shown as "Deleted user".
+    author          = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='posts')
     post_type       = models.CharField(max_length=15, choices=POST_TYPES, default='text')
     content         = models.TextField()
     video_url       = models.URLField(blank=True)
@@ -160,7 +169,7 @@ class Comment(models.Model):
     """Threaded comments on posts."""
     id         = models.CharField(primary_key=True, max_length=26, default=generate_ulid, editable=False)
     post       = models.ForeignKey(Post, on_delete=models.CASCADE, related_name='comments')
-    author     = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='comments')
+    author     = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='comments')
     parent     = models.ForeignKey('self', on_delete=models.CASCADE, null=True, blank=True, related_name='replies')
     content    = models.TextField()
     is_deleted = models.BooleanField(default=False)
@@ -260,8 +269,9 @@ class Message(models.Model):
     """
     id        = models.CharField(primary_key=True, max_length=26, default=generate_ulid, editable=False)
     community = models.ForeignKey(Community, on_delete=models.CASCADE, related_name='messages')
+    # SET_NULL: deleting an account keeps its messages, shown as "Deleted user".
     sender    = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='community_messages'
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='community_messages'
     )
     content         = models.TextField()
     # Self-referential FK — null for top-level messages, set for replies
@@ -276,6 +286,12 @@ class Message(models.Model):
     attachment_type = models.CharField(max_length=100, blank=True)
     attachment_size = models.PositiveIntegerField(default=0)
     is_deleted      = models.BooleanField(default=False)
+    # Who hid the message and when (the sender, or a group admin/moderator).
+    deleted_at      = models.DateTimeField(null=True, blank=True)
+    deleted_by      = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='deleted_community_messages',
+    )
     reactions       = models.JSONField(default=dict, blank=True)
     created_at      = models.DateTimeField(auto_now_add=True)
 
