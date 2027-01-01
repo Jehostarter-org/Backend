@@ -38,6 +38,7 @@ from .serializers import (
 )
 
 from memberships.access import country_filter, require_country_access
+from .filters import BoostedFirstOrderingFilter
 
 # Default search radius
 DEFAULT_RADIUS_KM = 50
@@ -190,7 +191,7 @@ class ShopListingListCreateView(generics.ListCreateAPIView):
     """
     serializer_class = ShopListingSerializer
     parser_classes   = [MultiPartParser, FormParser, JSONParser]
-    filter_backends  = [filters.SearchFilter, filters.OrderingFilter]
+    filter_backends  = [filters.SearchFilter, BoostedFirstOrderingFilter]
     search_fields    = ['title', 'description']
     ordering_fields  = ['price', 'created_at']
 
@@ -373,6 +374,7 @@ class ShopListingDetailView(generics.RetrieveUpdateDestroyAPIView):
         return listing
 
 
+
 BOOST_PLAN_PRICES = {
     7: Decimal("5.00"),
     14: Decimal("9.00"),
@@ -387,8 +389,33 @@ BOOST_PLAN_PRICES_BY_CURRENCY = {
 }
 
 
+def boost_prices_for(shop):
+    """(currency, {days: amount}) a shop pays for boosts: its own currency when priced, else USD."""
+    shop_currency = (getattr(shop, 'currency', None) or 'USD').upper()
+    if shop_currency in BOOST_PLAN_PRICES_BY_CURRENCY:
+        return shop_currency, BOOST_PLAN_PRICES_BY_CURRENCY[shop_currency]
+    return 'USD', BOOST_PLAN_PRICES
+
+
 class BoostListingView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, pk):
+        """GET /api/shops/listings/<pk>/boost/ — prices and current boost, for the seller only."""
+        listing = ShopListing.objects.select_related('shop').filter(
+            pk=pk, shop__owner=request.user, is_deleted=False,
+        ).first()
+        if not listing:
+            return Response({'detail': 'Listing not found.'}, status=404)
+        currency, prices = boost_prices_for(listing.shop)
+        active = bool(listing.is_boosted and listing.boost_expires_at and listing.boost_expires_at > timezone.now())
+        return Response({
+            'currency': currency,
+            'options': [{'days': d, 'amount': str(prices[d])} for d in sorted(prices)],
+            'is_boosted': active,
+            'boost_expires_at': listing.boost_expires_at if active else None,
+            'shop_on_hold': listing.shop.on_hold,
+        })
 
     def post(self, request, pk):
         try:
@@ -415,13 +442,8 @@ class BoostListingView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        shop_currency = (getattr(listing.shop, 'currency', None) or 'USD').upper()
-        if shop_currency in BOOST_PLAN_PRICES_BY_CURRENCY:
-            currency = shop_currency
-            amount = BOOST_PLAN_PRICES_BY_CURRENCY[currency][duration_days]
-        else:
-            currency = 'USD'
-            amount = BOOST_PLAN_PRICES[duration_days]
+        currency, prices = boost_prices_for(listing.shop)
+        amount = prices[duration_days]
         boost = serializer.save(
             listing=listing,
             user=request.user,

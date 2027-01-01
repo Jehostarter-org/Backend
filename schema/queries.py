@@ -23,6 +23,7 @@ from shops.models import ShopListing
 from services.models import ServiceRequest, MigrationSpecialist
 from memberships.models import MembershipPlan, UserMembership
 from memberships.access import allowed_countries, country_filter
+from shops.filters import boosted_first
 
 
 def haversine_distance_km(lat1, lon1, lat2, lon2) -> float:
@@ -204,6 +205,7 @@ class Query:
                     Q(title__icontains=search) | Q(description__icontains=search)
                 )
 
+            qs = boosted_first(qs)
             return list(qs[offset:offset + limit])
 
         return await fetch()

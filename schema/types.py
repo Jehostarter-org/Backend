@@ -205,9 +205,20 @@ class ShopListingType:
     listing_type: auto
     condition: auto
     is_available: auto
-    is_boosted: auto
-    boost_expires_at: Optional[datetime]
     created_at: auto
+
+    # Only the seller may see that a listing is boosted.
+    def _is_owner(self, info) -> bool:
+        user = getattr(info.context.request, 'user', None)
+        return bool(user and user.is_authenticated and self.shop.owner_id == user.id)
+
+    @strawberry.field
+    def is_boosted(self, info: strawberry.Info) -> bool:
+        return bool(self.is_boosted) if ShopListingType._is_owner(self, info) else False
+
+    @strawberry.field
+    def boost_expires_at(self, info: strawberry.Info) -> Optional[datetime]:
+        return self.boost_expires_at if ShopListingType._is_owner(self, info) else None
 
 
 # ─── Services ─────────────────────────────────────────────────────────────────

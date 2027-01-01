@@ -72,10 +72,21 @@ class ShopListingSerializer(serializers.ModelSerializer):
             'id', 'shop', 'shop_id', 'seller_id', 'category', 'category_name', 'category_slug',
             'subcategory',
             'title', 'description', 'price', 'currency',
-            'listing_type', 'condition', 'is_boosted',
+            'listing_type', 'condition', 'is_boosted', 'boost_expires_at',
             'is_available', 'images', 'created_at',
         ]
-        read_only_fields = ['id', 'shop', 'shop_id', 'seller_id', 'is_boosted', 'created_at']
+        read_only_fields = ['id', 'shop', 'shop_id', 'seller_id', 'is_boosted', 'boost_expires_at', 'created_at']
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # Boosting is between the seller and us: buyers only see the listing rise, never a badge.
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        is_owner = bool(user and user.is_authenticated and instance.shop.owner_id == user.id)
+        if not is_owner:
+            data['is_boosted'] = False
+            data['boost_expires_at'] = None
+        return data
 
     def create(self, validated_data):
         request = self.context.get('request')
