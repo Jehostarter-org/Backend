@@ -21,7 +21,9 @@ from django.contrib.auth import get_user_model
 import secrets
 from datetime import timedelta
 from django.utils import timezone
-from django.core.mail import send_mail
+from notifications.service import notify
+from users.email_alerts import alert_email_failure
+from .invite_email import INVITE_DAYS, send_invite_email
 from django.conf import settings as django_settings
 from .models import CommunityInvite
 from .broadcast import broadcast_to_community, broadcast_global_event
@@ -672,62 +674,57 @@ class InviteByEmailView(APIView):
             return Response({'detail': 'Community not found.'}, status=404)
 
         emails = request.data.get('emails', [])
+        if isinstance(emails, str):
+            emails = [e for e in emails.replace(';', ',').split(',')]
+        emails = [str(e).strip().lower() for e in emails if str(e).strip()]
         if not emails:
             return Response({'detail': 'No emails provided.'}, status=400)
 
         User         = get_user_model()
-        frontend_url = getattr(django_settings, 'FRONTEND_URL', 'http://localhost:3000')
-        sent         = []
-        skipped      = []
+        frontend_url = getattr(django_settings, 'FRONTEND_URL', 'http://localhost:3000').rstrip('/')
+        sent, skipped, failed = [], [], []
 
-        for email in emails:
-            email = email.strip().lower()
-            if not email:
-                continue
-
-            # Check if user exists in the platform
-            if not User.objects.filter(email=email).exists():
+        for email in dict.fromkeys(emails):  # drop duplicates, keep order
+            # Only people who already have a Jehostarter account can be invited.
+            user = User.objects.filter(email__iexact=email, is_active=True).first()
+            if user is None or CommunityMember.objects.filter(community=community, user=user).exists():
                 skipped.append(email)
                 continue
-
-            # Skip if already a member
-            user = User.objects.get(email=email)
-            if CommunityMember.objects.filter(community=community, user=user).exists():
-                skipped.append(email)
-                continue
-
-            token      = secrets.token_urlsafe(32)
-            expires_at = timezone.now() + timedelta(days=7)
 
             invite = CommunityInvite.objects.create(
                 community=community,
                 invited_by=request.user,
-                email=email,
-                token=token,
-                expires_at=expires_at,
+                email=user.email,
+                token=secrets.token_urlsafe(32),
+                expires_at=timezone.now() + timedelta(days=INVITE_DAYS),
             )
-
             invite_url = f"{frontend_url}/invite/{invite.token}"
 
-            send_mail(
-                subject=f"You've been invited to join {community.name}",
-                message=(
-                    f"Hi,\n\n"
-                    f"{request.user.username} has invited you to join "
-                    f"'{community.name}' on the platform.\n\n"
-                    f"Click the link below to accept:\n{invite_url}\n\n"
-                    f"This link expires in 7 days."
-                ),
-                from_email=getattr(django_settings, 'DEFAULT_FROM_EMAIL', 'noreply@example.com'),
-                recipient_list=[email],
-                fail_silently=True,
+            # In-app notification, so the invite is seen even if the email is slow or lost.
+            notify(
+                user, 'community_invite', f'Invitation to {community.name}',
+                f'{request.user.get_full_name() or request.user.username} invited you to join {community.name}.',
+                link=f'/invite/{invite.token}', actor=request.user,
+                data={'community_id': str(community.pk)},
             )
+            try:
+                send_invite_email(invite, request.user, invite_url)
+            except Exception as exc:
+                alert_email_failure('community invite', exc)
+                failed.append(email)
+                continue
             sent.append(email)
 
+        parts = [f"Invites emailed to {len(sent)} {'person' if len(sent) == 1 else 'people'}."]
+        if failed:
+            parts.append(f"{len(failed)} couldn't be emailed but were notified in the app.")
+        if skipped:
+            parts.append(f"{len(skipped)} skipped (no Jehostarter account, or already a member).")
         return Response({
             'sent':    sent,
+            'failed':  failed,
             'skipped': skipped,
-            'detail':  f"Invites sent to {len(sent)} user(s). {len(skipped)} skipped.",
+            'detail':  ' '.join(parts),
         })
 
 
