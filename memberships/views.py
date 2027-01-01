@@ -9,6 +9,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from notifications.service import notify
 from .models import EligibilityCheck, EligibilityDocument, MembershipPlan, UserMembership
 from .services import MembershipPurchaseBlocked, activate_membership, check_can_buy
 from .serializers import (
@@ -401,6 +402,9 @@ class AdminProcessEligibilityView(APIView):
             check.rejection_reason = ''
             check.reviewed_at = timezone.now()
             check.save(update_fields=['status', 'rejection_reason', 'reviewed_at', 'updated_at'])
+            notify(check.user, 'eligibility_result', 'Eligibility Check Approved',
+                   'Your documents were checked and your eligibility is approved.',
+                   link='/dashboard/eligibility-check', data={'status': 'approved'})
             return Response({
                 'message': f'Eligibility check for {check.user.email or check.user.username} approved.',
                 'status': 'approved',
@@ -416,6 +420,9 @@ class AdminProcessEligibilityView(APIView):
             check.rejection_reason = notes
             check.reviewed_at = timezone.now()
             check.save(update_fields=['status', 'rejection_reason', 'reviewed_at', 'updated_at'])
+            notify(check.user, 'eligibility_result', 'Eligibility Check Not Approved',
+                   f'Your eligibility check was not approved. Reason: {notes}',
+                   link='/dashboard/eligibility-check', data={'status': 'rejected'})
             return Response({
                 'message': f'Eligibility check for {check.user.email or check.user.username} rejected.',
                 'status': 'rejected',

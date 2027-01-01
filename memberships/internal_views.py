@@ -2,6 +2,8 @@ import hmac
 import hashlib
 import json
 import logging
+
+from notifications.service import notify
 import time
 from decimal import Decimal
 from datetime import timedelta
@@ -223,6 +225,9 @@ class InternalPaymentCallbackView(APIView):
                         listing.boost_expires_at = timezone.now() + timedelta(days=boost.duration_days)
                         listing.save()
                         logger.info(f"Approved boost {boost.id} for listing {listing.id}")
+                        notify(boost.user, 'boost_approved', 'Boost Started',
+                               f'"{listing.title}" is boosted for {boost.duration_days} days and will show at the top of the marketplace.',
+                               link='/dashboard/sellers-product', data={'listing_id': str(listing.id), 'boost_id': str(boost.id)})
                     else:
                         logger.warning(f"Boost request {resource_id} not found for payment {payment_id}")
 

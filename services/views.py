@@ -150,7 +150,7 @@ def _broadcast_airport_pickup(sr, actor):
         Notification(
             recipient=p.user,
             actor=actor,
-            notification_type='service_accepted',
+            notification_type='pickup_request',
             title=notif_title,
             message=notif_msg,
             link=notif_link,
@@ -795,10 +795,18 @@ class ClaimServiceView(APIView):
                 pass
             provider_name = provider_name or user.get_full_name() or user.username
             notify(
-                sr.requester, 'service_accepted',
+                sr.requester, 'chaperone_accepted',
                 'Chaperone Request Accepted',
                 f'{provider_name} has accepted your request for assistance.',
                 link='/dashboard/chaperone', actor=user,
+            )
+        elif sr.service_type == 'airport_pickup':
+            driver_name = user.get_full_name() or user.username
+            notify(
+                sr.requester, 'pickup_accepted',
+                'Driver Assigned',
+                f'{driver_name} has accepted your airport pickup.',
+                link='/dashboard/notification', actor=user,
             )
 
         return Response(
@@ -825,6 +833,32 @@ class UpcomingPickupsView(generics.ListAPIView):
             service_type='airport_pickup',
             status__in=['accepted', 'in_progress'],
         ).select_related('requester', 'airport_pickup_details')
+
+
+def _notify_trip_status(sr, new_status, provider):
+    """Tell the customer what the driver or chaperone just did."""
+    is_chaperone = sr.service_type == 'chaperone'
+    who = 'Your chaperone' if is_chaperone else 'Your driver'
+    link = '/dashboard/chaperone' if is_chaperone else '/dashboard/notification'
+    if new_status == 'completed':
+        kind = 'chaperone_completed' if is_chaperone else 'pickup_completed'
+        title = 'Chaperone Service Finished' if is_chaperone else 'Trip Completed'
+        amount = f' You were charged {sr.currency or ""} {sr.price:,.2f}.'.replace('  ', ' ') if sr.price else ''
+        message = f'{who} has marked the service as finished.{amount}'
+    elif new_status == 'cancelled':
+        kind = 'chaperone_cancelled' if is_chaperone else 'pickup_cancelled'
+        title = 'Service Cancelled'
+        message = f'{who} cancelled this booking. Any payment hold has been released.'
+    else:
+        kind = 'chaperone_update' if is_chaperone else 'pickup_update'
+        title, message = {
+            'en_route':    ('Driver On The Way', 'Your driver is on the way to you.'),
+            'arrived':     ('Driver Arrived', 'Your driver has arrived at the pickup point.'),
+            'picked_up':   ('Trip Started', "You've been picked up. Enjoy your ride."),
+            'in_progress': ('Service Started', f'{who} has started the service.'),
+        }.get(new_status, ('Booking Update', f'{who} updated your booking.'))
+    notify(sr.requester, kind, title, message, link=link, actor=provider,
+           data={'service_request_id': str(sr.id), 'status': new_status})
 
 
 class UpdateTripStatusView(APIView):
@@ -979,6 +1013,8 @@ class UpdateTripStatusView(APIView):
 
             sr.save()
 
+        _notify_trip_status(sr, new_status, request.user)
+
         resp_data = {
             'service_id': sr.id,
             'status': sr.status,
@@ -1023,7 +1059,16 @@ class ReviewServiceView(generics.CreateAPIView):
             requester=self.request.user,
             status__in=['completed', 'in_progress'],
         )
-        serializer.save(service_request=sr, reviewer=self.request.user)
+        review = serializer.save(service_request=sr, reviewer=self.request.user)
+        if sr.provider_id:
+            rating = getattr(review, 'rating', None)
+            stars = f' ({rating}★)' if rating else ''
+            notify(
+                sr.provider, 'review_received', 'New Review',
+                f'{self.request.user.get_full_name() or self.request.user.username} reviewed your service{stars}.',
+                link='/dashboard/chaperone/my-jobs' if sr.service_type == 'chaperone' else '/dashboard',
+                actor=self.request.user, data={'service_request_id': str(sr.id)},
+            )
 
 
 class RatePassengerView(APIView):
@@ -1523,7 +1568,7 @@ class BroadcastChaperoneServiceView(APIView):
             notifications.append(Notification(
                 recipient=profile.user,
                 actor=request.user,
-                notification_type='service_accepted',
+                notification_type='chaperone_request',
                 title=notif_title,
                 message=notif_msg,
                 link=notif_link,
@@ -1533,7 +1578,7 @@ class BroadcastChaperoneServiceView(APIView):
         notifications.append(Notification(
             recipient=request.user,
             actor=request.user,
-            notification_type='service_accepted',
+            notification_type='chaperone_booked',
             title='Chaperone Booking Confirmed',
             message=f'Your request for {help_type_display} assistance in {sr.city or sr.country_code} has been submitted. A chaperone will respond shortly.',
             link='/dashboard/chaperone',
@@ -1705,6 +1750,14 @@ class AdminProviderApprovalDetailView(generics.RetrieveAPIView):
         return Response(data)
 
 
+def _provider_home(profile):
+    if profile.service_type == 'chaperone':
+        return '/dashboard/chaperone/my-jobs'
+    if profile.service_type == 'airport_pickup':
+        return '/dashboard/airport-pickup/drivers-airport-pickup/drivers-pickup/available-jobs'
+    return '/dashboard'
+
+
 class AdminProcessProviderApprovalView(APIView):
     """Admin: Approve / reject a provider profile — POST /api/services/admin/providers/<pk>/process-approval/"""
     permission_classes = [permissions.IsAdminUser]
@@ -1722,6 +1775,12 @@ class AdminProcessProviderApprovalView(APIView):
             profile.reviewed_at = timezone.now()
             profile.rejection_reason = ''
             profile.save(update_fields=['approval_status', 'is_active', 'reviewed_by', 'reviewed_at', 'rejection_reason'])
+            notify(
+                profile.user, 'provider_approval',
+                f'{profile.get_service_type_display()} Application Approved',
+                f'You are now an approved {profile.get_service_type_display().lower()} provider and can accept jobs.',
+                link=_provider_home(profile), data={'status': 'approved', 'service_type': profile.service_type},
+            )
             return Response({
                 'message': f'{profile.get_service_type_display()} profile for {profile.full_name} approved.',
                 'status': 'approved',
@@ -1739,6 +1798,12 @@ class AdminProcessProviderApprovalView(APIView):
             profile.reviewed_at = timezone.now()
             profile.rejection_reason = notes
             profile.save(update_fields=['approval_status', 'is_active', 'reviewed_by', 'reviewed_at', 'rejection_reason'])
+            notify(
+                profile.user, 'provider_approval',
+                f'{profile.get_service_type_display()} Application Not Approved',
+                f'Your application was not approved. Reason: {notes}',
+                link=_provider_home(profile), data={'status': 'rejected', 'service_type': profile.service_type},
+            )
             return Response({
                 'message': f'{profile.get_service_type_display()} profile for {profile.full_name} rejected.',
                 'status': 'rejected',
@@ -1888,6 +1953,16 @@ class CancelServiceRequestView(APIView):
 
             sr.status = 'cancelled'
             sr.save()
+        if sr.provider_id and sr.provider_id != request.user.id:
+            is_chaperone = sr.service_type == 'chaperone'
+            notify(
+                sr.provider, 'chaperone_cancelled' if is_chaperone else 'pickup_cancelled',
+                'Booking Cancelled',
+                'The customer cancelled this booking. You no longer need to attend.',
+                link='/dashboard/chaperone/my-jobs' if is_chaperone
+                else '/dashboard/airport-pickup/drivers-airport-pickup/drivers-pickup/available-jobs',
+                actor=request.user, data={'service_request_id': str(sr.id)},
+            )
         return Response({
             'status': 'cancelled',
             'payment_status': getattr(sr, 'payment_status', 'released'),

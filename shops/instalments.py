@@ -104,9 +104,9 @@ def listing_is_reserved(listing) -> bool:
 
 # ── notifications ────────────────────────────────────────────────────────────
 
-def _notify(user, title, message, link='/dashboard/orders'):
+def _notify(user, kind, title, message, link='/dashboard/orders'):
     # Saved and pushed live; never raises, so a payment step can't break.
-    notify(user, 'system', title, message, link=link)
+    notify(user, kind, title, message, link=link)
 
 
 def _money(order, amount):
@@ -126,13 +126,17 @@ def after_instalment_paid(order: Order):
     if not order.installments.exclude(status='paid').exists():
         order.status = 'ready_for_collection'
         order.save(update_fields=['status'])
-        _notify(order.buyer, 'Fully paid: ready to collect',
+        _notify(order.buyer, 'order_update', 'Fully paid: ready to collect',
                 f"You've paid for {listing.title} in full. Arrange collection with the seller, "
                 f"then confirm collection on your Orders page.")
-        _notify(order.shop.owner, 'Order fully paid',
+        _notify(order.shop.owner, 'order_update', 'Order fully paid',
                 f"{listing.title} is fully paid. The buyer will collect it from you.")
     else:
         order.save(update_fields=['status'])
+        paid = order.installments.filter(status='paid').count()
+        total = order.installments.count()
+        _notify(order.buyer, 'order_update', 'Instalment Payment Received',
+                f"Payment {paid} of {total} for {listing.title} went through.")
 
 
 def confirm_collection(order: Order, user):
@@ -143,7 +147,7 @@ def confirm_collection(order: Order, user):
     order.status = 'completed'
     order.collected_at = timezone.now()
     order.save(update_fields=['status', 'collected_at'])
-    _notify(order.shop.owner, 'Item collected', f"The buyer confirmed collecting {order.listing.title}.")
+    _notify(order.shop.owner, 'order_update', 'Item collected', f"The buyer confirmed collecting {order.listing.title}.")
     return order
 
 
@@ -197,8 +201,8 @@ def _notify_cancelled(order: Order):
     reason = who.get(order.cancelled_by, 'Jehostarter')
     refund_txt = (f" You'll get {_money(order, order.refund_amount)} back once the refund is processed."
                   if order.refund_amount > 0 else '')
-    _notify(order.buyer, 'Order cancelled', f"Your order for {order.listing.title} was cancelled by {reason}.{refund_txt}")
-    _notify(order.shop.owner, 'Order cancelled',
+    _notify(order.buyer, 'order_cancelled', 'Order cancelled', f"Your order for {order.listing.title} was cancelled by {reason}.{refund_txt}")
+    _notify(order.shop.owner, 'order_cancelled', 'Order cancelled',
             f"The order for {order.listing.title} was cancelled by {reason}."
             + (" The buyer is being refunded, so your share of their payments will be taken back from your Stripe account."
                if order.refund_amount > 0 else ''))
@@ -256,10 +260,10 @@ def settle_refund(order: Order, seller_repaid_outside=False):
         order.save(update_fields=['seller_owed_amount', 'seller_owed_since'])
         if first_time:
             days = MarketplaceSettings.load().seller_repay_days
-            _notify(order.shop.owner, 'Refund: money owed',
+            _notify(order.shop.owner, 'refund_update', 'Refund: money owed',
                     f"A refund for {order.listing.title} needs {_money(order, owed)} back from you, but your Stripe "
                     f"balance is too low. Add funds to your Stripe account within {days} days, or your shop will be put on hold.")
-            _notify(order.buyer, 'Refund in progress',
+            _notify(order.buyer, 'refund_update', 'Refund in progress',
                     f"Your refund for {order.listing.title} is waiting for the seller to return the money. "
                     "We'll let you know as soon as it's on its way.")
         return False
@@ -287,7 +291,7 @@ def settle_refund(order: Order, seller_repaid_outside=False):
     order.save(update_fields=['status', 'refunded_at', 'seller_owed_amount', 'seller_owed_since'])
     _release_listing(order)
     _maybe_lift_hold(order.shop)
-    _notify(order.buyer, 'Refund sent',
+    _notify(order.buyer, 'refund_update', 'Refund sent',
             f"{_money(order, order.refund_amount)} for {order.listing.title} has been refunded to your card. "
             "It can take 5–10 business days to show.")
     return True
@@ -299,7 +303,7 @@ def _maybe_lift_hold(shop: Shop):
         shop.hold_reason = ''
         shop.held_at = None
         shop.save(update_fields=['on_hold', 'hold_reason', 'held_at'])
-        _notify(shop.owner, 'Shop back online', "Thanks for repaying. Your shop is no longer on hold.")
+        _notify(shop.owner, 'shop_status', 'Shop back online', "Thanks for repaying. Your shop is no longer on hold.")
 
 
 def mark_seller_repaid(order: Order):
@@ -350,7 +354,7 @@ def process_instalments(now=None, charge=None):
                 inst.last_error = str(exc)[:255]
                 inst.save(update_fields=['status', 'first_failed_at', 'last_error', 'attempts'])
                 stats['failed'] += 1
-                _notify(order.buyer, 'Instalment payment failed',
+                _notify(order.buyer, 'payment_failed', 'Instalment payment failed',
                         f"We couldn't charge instalment {inst.installment_number} of {_money(order, inst.amount)} for "
                         f"{order.listing.title}. Please make sure your card has funds. We'll try again tomorrow; "
                         f"after {conf.missed_payment_retry_days} days the order will be cancelled.")
@@ -372,7 +376,7 @@ def process_instalments(now=None, charge=None):
                 shop.held_at = now
                 shop.save(update_fields=['on_hold', 'hold_reason', 'held_at'])
                 stats['held'] += 1
-                _notify(shop.owner, 'Shop on hold',
+                _notify(shop.owner, 'shop_status', 'Shop on hold',
                         f"Your shop is on hold because {_money(order, order.seller_owed_amount)} for a refund hasn't been repaid. "
                         "Add funds to your Stripe account and your shop will come back online automatically.")
     return stats

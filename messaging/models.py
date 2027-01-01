@@ -83,7 +83,7 @@ class Conversation(models.Model):
         Notification.objects.filter(
             recipient=user,
             is_read=False,
-            notification_type__in=('direct_message', 'support_message'),
+            notification_type__in=('direct_message', 'support_message', 'shop_inquiry'),
             link=self.notification_link(),
         ).update(is_read=True, read_at=timezone.now())
         return updated

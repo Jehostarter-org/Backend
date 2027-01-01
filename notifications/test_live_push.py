@@ -60,8 +60,9 @@ class LivePushTests(TestCase):
     def test_instalment_notifications_are_pushed_live(self):
         from shops.instalments import _notify
         ch = self._listen(self.alice)
-        _notify(self.alice, 'Instalment paid', 'Payment 2 of 4 received')
+        _notify(self.alice, 'order_update', 'Instalment paid', 'Payment 2 of 4 received')
         p = self._receive(ch)['payload']
         self.assertEqual(p['title'], 'Instalment paid')
         self.assertEqual(p['link'], '/dashboard/orders')
+        self.assertEqual((p['type'], p['category']), ('order_update', 'marketplace'))
         self.assertTrue(p['notification_id'])

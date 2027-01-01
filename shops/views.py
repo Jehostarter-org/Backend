@@ -1,5 +1,6 @@
 import logging
 import uuid
+from notifications.service import notify
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from django.conf import settings
@@ -428,8 +429,8 @@ class BoostListingView(APIView):
 
         from utils.payment_client import payment_client
         frontend_base = getattr(settings, "FRONTEND_URL", "http://localhost:3000").rstrip("/")
-        success_url = f"{frontend_base}/dashboard/listings?boost_payment=success&session_id={{CHECKOUT_SESSION_ID}}"
-        cancel_url = f"{frontend_base}/dashboard/listings?boost_payment=cancelled"
+        success_url = f"{frontend_base}/dashboard/sellers-product?boost_payment=success&session_id={{CHECKOUT_SESSION_ID}}"
+        cancel_url = f"{frontend_base}/dashboard/sellers-product?boost_payment=cancelled"
 
         try:
             pay_resp = payment_client.create_payment(
@@ -722,14 +723,22 @@ class AdminProcessShopApprovalView(APIView):
 
         if action == 'approve':
             approval_request.approve(request.user, notes)
+            notify(shop.owner, 'shop_status', 'Shop Approved', f'Your shop "{shop.name}" is approved and live.',
+                   link='/dashboard/sellers-product', data={'shop_id': str(shop.id), 'status': 'approved'})
             return Response({'message': f'Shop "{shop.name}" approved.', 'status': 'approved'})
 
         elif action == 'reject':
             approval_request.reject(request.user, notes)
+            notify(shop.owner, 'shop_status', 'Shop Not Approved',
+                   f'Your shop "{shop.name}" was not approved.' + (f' Reason: {notes}' if notes else ''),
+                   link='/dashboard/sellers-product', data={'shop_id': str(shop.id), 'status': 'rejected'})
             return Response({'message': f'Shop "{shop.name}" rejected.', 'status': 'rejected', 'reason': notes})
 
         elif action == 'request_changes':
             approval_request.request_changes(request.user, changes_requested)
+            notify(shop.owner, 'shop_status', 'Changes Needed For Your Shop',
+                   f'Please update your shop "{shop.name}": {changes_requested}',
+                   link='/dashboard/sellers-product', data={'shop_id': str(shop.id), 'status': 'changes_requested'})
             return Response({
                 'message': f'Changes requested for "{shop.name}".',
                 'status': 'changes_requested',
@@ -1106,6 +1115,15 @@ class AttachOrderPaymentMethodView(APIView):
 
             # Installment orders wait for admin approval (which charges installment #1).
             # A full payment has no approval step, so charge it as soon as the card is saved.
+        # The order is complete from the buyer's side now, so tell the seller and buyer.
+        notify(order.shop.owner, 'order_placed', 'New Instalment Order',
+               f'Someone wants to buy {order.listing.title} in instalments. '
+               'We are checking the order and will let you know when it is approved.',
+               link='/dashboard/orders', actor=request.user, data={'order_id': str(order.id)})
+        notify(order.buyer, 'order_update', 'Order Submitted',
+               f'Your instalment order for {order.listing.title} is being reviewed. '
+               "We'll let you know once it's approved.",
+               link='/dashboard/orders', data={'order_id': str(order.id)})
         return Response(data, status=status.HTTP_200_OK)
 
 
@@ -1159,6 +1177,10 @@ class AdminProcessOrderApprovalView(APIView):
                 order.status = 'rejected'
                 order.rejection_reason = reason
                 order.save(update_fields=['status', 'rejection_reason'])
+                notify(order.buyer, 'order_rejected', 'Order Declined',
+                       f'Your instalment order for {order.listing.title} was not approved.'
+                       + (f' Reason: {reason}' if reason else ''),
+                       link='/dashboard/orders', data={'order_id': str(order.id)})
                 return Response({
                     'order_id': order.id,
                     'status': order.status,
@@ -1189,6 +1211,12 @@ class AdminProcessOrderApprovalView(APIView):
                 order.status = 'approved'
                 order.save(update_fields=['status'])
                 after_instalment_paid(order)
+                notify(order.buyer, 'order_approved', 'Order Approved',
+                       f'Your instalment plan for {order.listing.title} is approved and the first payment was taken.',
+                       link='/dashboard/orders', data={'order_id': str(order.id)})
+                notify(order.shop.owner, 'order_approved', 'Order Approved',
+                       f'The instalment order for {order.listing.title} is approved. The item is now reserved for the buyer.',
+                       link='/dashboard/orders', data={'order_id': str(order.id)})
                 return Response({
                     'order_id': order.id,
                     'status': order.status,

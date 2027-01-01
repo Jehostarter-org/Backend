@@ -23,9 +23,16 @@ def notify_recipient_on_new_message(sender, instance, created, **kwargs):
     # the community message thread. Any admin whose support reply reaches the
     # customer should be surfaced as a support message notification.
     is_support    = conversation.is_support()
-    notif_type    = 'support_message' if is_support else 'direct_message'
+    # A chat started from a marketplace listing is a shop enquiry, so the seller
+    # can tell buyer questions apart from ordinary messages.
+    is_listing    = (conversation.linked_object_type or '') == 'shop_listing'
+    if is_support:
+        notif_type, title = 'support_message', 'New support message'
+    elif is_listing:
+        notif_type, title = 'shop_inquiry', f'New enquiry from {sender_name}'
+    else:
+        notif_type, title = 'direct_message', f'New message from {sender_name}'
     link          = conversation.notification_link()
-    title         = 'New support message' if is_support else f'New message from {sender_name}'
 
     try:
         from notifications.models import Notification
@@ -63,6 +70,7 @@ def notify_recipient_on_new_message(sender, instance, created, **kwargs):
                     'conversation_id':   conversation.id,
                     'sender_id':         instance.sender.id,
                     'sender_name':       sender_name,
+                    'category':          notif.category,
                 },
             }
         )
