@@ -22,6 +22,7 @@ from memberships.views import (
     UpgradeMembershipView,
 )
 from memberships.internal_views import InternalPaymentCallbackView
+from utils.exchange_rates import ExchangeRatesView
 from memberships.payment_views import (
     InitializePaymentView,
     VerifyPaymentStatusView,
@@ -48,6 +49,7 @@ urlpatterns = [
     # Email verification (registered here so they are always available)
     path('api/users/verify-email/',        VerifyEmailView.as_view(),               name='verify_email'),
     path('api/users/resend-verification/', ResendVerificationEmailView.as_view(),    name='resend_verification'),
+    path('api/exchange-rates/',            ExchangeRatesView.as_view(),              name='exchange_rates'),
     path('api/location-search/',           LocationSearchView.as_view(),             name='location_search'),
     path('api/users/',                     include('users.urls')),
     path('api/memberships/',               include('memberships.urls')),

@@ -854,7 +854,7 @@ def _charge_installment(order, installment):
 
     from .instalments import split_amount
     charge_dec = Decimal(str(installment.amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    # Jehostarter's instalment fee comes out of the seller's share (2 % weekly / 5 % monthly by default)
+    # Jehostarter's instalment fee comes out of the seller's share (2 % weekly / 3.5 % monthly by default)
     fee_dec, payout_dec = split_amount(charge_dec, order.fee_percent)
     charge_amount = float(charge_dec)
     fee_amount = float(fee_dec)
@@ -1031,6 +1031,12 @@ class CreateOrderView(APIView):
                  'code': 'eligibility_required'},
                 status=status.HTTP_403_FORBIDDEN,
             )
+        # A proposal whose card was never saved (the card step failed or the buyer left checkout)
+        # was never sent to the seller and nothing was charged, so start again instead of
+        # blocking the buyer with "already have a proposal".
+        Order.objects.filter(
+            buyer=request.user, listing=listing, status='proposed', stripe_payment_method_id='',
+        ).delete()
         if Order.objects.filter(buyer=request.user, listing=listing, status__in=('proposed', 'pending')).exists():
             return Response({'detail': 'You already have a proposal for this item.', 'code': 'duplicate'},
                             status=status.HTTP_409_CONFLICT)
