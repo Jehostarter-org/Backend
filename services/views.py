@@ -36,6 +36,7 @@ from .serializers import (
     ImmigrationOfficerSerializer,
 )
 from notifications.models import Notification
+from notifications.service import notify, notify_many
 from memberships.access import country_filter, require_country_access
 from . import chaperone_pricing
 from .chaperone_pricing import ChaperonePricingError
@@ -138,7 +139,7 @@ def _broadcast_airport_pickup(sr, actor):
         .select_related('user')
     )
 
-    notif_link  = '/dashboard/airport-pickup/drivers-airport-pickup/drivers-pickup'
+    notif_link  = '/dashboard/airport-pickup/drivers-airport-pickup/drivers-pickup/available-jobs'
     notif_title = 'New Airport Pickup Request'
     notif_msg = (
         f'A passenger needs a ride from {airport_name} '
@@ -156,27 +157,8 @@ def _broadcast_airport_pickup(sr, actor):
         )
         for p in drivers
     ]
-    if notifications:
-        Notification.objects.bulk_create(notifications)
-
-    # ── 3. Live push to each driver's notification channel ────────────────
-    for profile in drivers:
-        try:
-            layer = get_channel_layer()
-            if layer:
-                async_to_sync(layer.group_send)(
-                    f'user_notifications_{profile.user.id}',
-                    {
-                        'type': 'new_notification',
-                        'payload': {
-                            'title': notif_title,
-                            'message': notif_msg,
-                            'link': notif_link,
-                        },
-                    }
-                )
-        except Exception:
-            pass  # non-critical
+    # Saved and pushed live to each driver's open tabs.
+    notify_many(notifications)
 
     return len(notifications)
 
@@ -812,32 +794,12 @@ class ClaimServiceView(APIView):
             except Exception:
                 pass
             provider_name = provider_name or user.get_full_name() or user.username
-            Notification.objects.create(
-                recipient=sr.requester,
-                actor=user,
-                notification_type='service_accepted',
-                title='Chaperone Request Accepted',
-                message=f'{provider_name} has accepted your request for assistance.',
-                link='/dashboard/chaperone',
+            notify(
+                sr.requester, 'service_accepted',
+                'Chaperone Request Accepted',
+                f'{provider_name} has accepted your request for assistance.',
+                link='/dashboard/chaperone', actor=user,
             )
-            try:
-                from asgiref.sync import async_to_sync
-                from channels.layers import get_channel_layer
-                channel_layer = get_channel_layer()
-                if channel_layer:
-                    async_to_sync(channel_layer.group_send)(
-                        f'user_notifications_{sr.requester.id}',
-                        {
-                            'type': 'new_notification',
-                            'payload': {
-                                'title': 'Chaperone Request Accepted',
-                                'message': f'{provider_name} has accepted your request for assistance.',
-                                'link': '/dashboard/chaperone',
-                            },
-                        }
-                    )
-            except Exception:
-                pass
 
         return Response(
             ServiceRequestSerializer(sr, context={'request': request}).data,
@@ -1577,29 +1539,8 @@ class BroadcastChaperoneServiceView(APIView):
             link='/dashboard/chaperone',
         ))
 
-        if notifications:
-            Notification.objects.bulk_create(notifications)
-
-        # ── 3. Send real-time WebSocket notifications ─────────────────────
-        for profile in chaperones:
-            try:
-                from asgiref.sync import async_to_sync
-                from channels.layers import get_channel_layer
-                channel_layer = get_channel_layer()
-                if channel_layer:
-                    async_to_sync(channel_layer.group_send)(
-                        f'user_notifications_{profile.user.id}',
-                        {
-                            'type': 'new_notification',
-                            'payload': {
-                                'title': notif_title,
-                                'message': notif_msg,
-                                'link': notif_link,
-                            },
-                        }
-                    )
-            except Exception:
-                pass
+        # Saved and pushed live to each chaperone and to the requester.
+        notify_many(notifications)
 
         return Response({
             'detail': f'Job broadcast to {max(len(chaperones), 0)} chaperone(s).',

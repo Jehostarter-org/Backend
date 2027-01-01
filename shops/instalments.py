@@ -19,6 +19,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from notifications.models import Notification
+from notifications.service import notify
 from utils.payment_client import PaymentClientError
 
 from .models import InstallmentSchedule, MarketplaceSettings, Order, Shop
@@ -104,12 +105,8 @@ def listing_is_reserved(listing) -> bool:
 # ── notifications ────────────────────────────────────────────────────────────
 
 def _notify(user, title, message, link='/dashboard/orders'):
-    try:
-        Notification.objects.create(
-            recipient=user, notification_type='system', title=title, message=message, link=link,
-        )
-    except Exception as exc:  # notifications must never break a payment step
-        logger.warning("Could not create notification for %s: %s", getattr(user, 'id', '?'), exc)
+    # Saved and pushed live; never raises, so a payment step can't break.
+    notify(user, 'system', title, message, link=link)
 
 
 def _money(order, amount):
