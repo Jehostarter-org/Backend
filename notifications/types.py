@@ -69,6 +69,7 @@ TYPES = [
     ('eligibility_result',     'Eligibility check result',    ACCOUNT),
     ('verification_result',    'Identity verification result', ACCOUNT),
     ('verification_reminder',  'Identity verification needed', ACCOUNT),
+    ('system_alert',           'System alert for staff',      ACCOUNT),
     ('provider_approval',      'Service provider application', ACCOUNT),
     ('review_received',        'New review',                  ACCOUNT),
     ('system',                 'System notification',         ACCOUNT),
