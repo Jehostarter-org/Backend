@@ -169,12 +169,9 @@ class MessageListView(generics.ListAPIView):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied('You are not a participant in this conversation.')
 
-        # Mark all incoming messages as read
-        conversation.messages.filter(
-            is_read=False
-        ).exclude(sender=user).update(
-            is_read=True,
-        )
+        # Opening the thread reads it: mark incoming messages and their
+        # "New message" notifications read.
+        conversation.mark_read_for(user)
 
         return conversation.messages.select_related('sender').prefetch_related('attachments')
 
@@ -231,11 +228,7 @@ def mark_read(request, conversation_id):
     if not can_access_conversation(request.user, conversation):
         raise PermissionDenied('You are not a participant in this conversation.')
 
-    updated = conversation.messages.filter(
-        is_read=False
-    ).exclude(
-        sender=request.user
-    ).update(is_read=True)
+    updated = conversation.mark_read_for(request.user)
 
     return Response({'marked_read': updated})
 

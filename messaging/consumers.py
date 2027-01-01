@@ -287,9 +287,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
     def _mark_messages_read(self):
         from .models import Conversation
         conversation = Conversation.objects.get(pk=self.conversation_id)
-        return conversation.messages.filter(
-            is_read=False
-        ).exclude(sender=self.user).update(is_read=True)
+        return conversation.mark_read_for(self.user)
 
     @database_sync_to_async
     def _unread_count(self):
