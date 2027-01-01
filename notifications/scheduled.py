@@ -128,4 +128,17 @@ def run_all(now=None):
         'memberships_ended': expire_memberships_and_notify(now),
         'boosts_ended': expire_boosts(now),
         'pickup_reminders': pickup_reminders(now),
+        'proposals_expired': _expire_proposals(now),
+        'verification_reminders': _kyc('grace_reminders', now),
+        'paused_unverified': _kyc('pause_unverified', now),
     }
+
+
+def _expire_proposals(now=None):
+    from shops.instalments import expire_proposals
+    return expire_proposals(now)
+
+
+def _kyc(name, now=None):
+    from verification import services
+    return getattr(services, name)(now)

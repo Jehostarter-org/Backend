@@ -65,6 +65,7 @@ urlpatterns = [
     path('api/services/',                  include('services.urls')),
     path('api/community/',                 include('community.urls')),
     path('api/notifications/',             include('notifications.urls')),
+    path('api/verification/',              include('verification.urls')),
     path('api/messaging/',                 include('messaging.urls', namespace='messaging')),
 
     # ── Internal Service-to-Service Payment Callback (from Payment Microservice) ──

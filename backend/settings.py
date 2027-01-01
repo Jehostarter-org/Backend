@@ -53,6 +53,7 @@ INSTALLED_APPS = [
     'services',
     'community',
     'notifications',
+    'verification',
     'portal',
     'messaging',
 ]

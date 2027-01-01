@@ -1,6 +1,7 @@
 import logging
 import uuid
 from notifications.service import notify
+from verification.permissions import IsKycReviewer
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from django.conf import settings
@@ -102,7 +103,8 @@ class ShopCreateView(generics.CreateAPIView):
             country_code = user.current_country,
             currency     = currency,
             location     = user.location,
-            is_active    = True,
+            # Hidden until the seller's identity is verified (see verification/).
+            is_active    = False,
         )
 
 
@@ -670,7 +672,7 @@ class ResubmitShopApprovalView(generics.UpdateAPIView):
 class AdminPendingApprovalsView(generics.ListAPIView):
     """Admin: List all shops pending approval — GET /api/shops/admin/shops/pending/"""
     serializer_class   = AdminShopApprovalListSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def get_queryset(self):
         return Shop.objects.filter(
@@ -682,7 +684,7 @@ class AdminPendingApprovalsView(generics.ListAPIView):
 class AdminAllShopApprovalsView(generics.ListAPIView):
     """Admin: List all shop approval requests — GET /api/shops/admin/shops/approvals/"""
     serializer_class   = AdminShopApprovalListSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsKycReviewer]
     filter_backends    = [filters.SearchFilter, filters.OrderingFilter]
     search_fields      = ['name', 'owner__email', 'owner__first_name', 'owner__last_name']
     ordering_fields    = ['created_at', 'name']
@@ -699,7 +701,7 @@ class AdminAllShopApprovalsView(generics.ListAPIView):
 class AdminShopApprovalDetailView(generics.RetrieveAPIView):
     """Admin: Detailed shop approval info — GET /api/shops/admin/shops/<id>/approval-detail/"""
     serializer_class   = AdminShopApprovalDetailSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsKycReviewer]
     lookup_field       = 'id'
 
     def get_queryset(self):
@@ -708,7 +710,7 @@ class AdminShopApprovalDetailView(generics.RetrieveAPIView):
 
 class AdminProcessShopApprovalView(APIView):
     """Admin: Approve / reject / request changes — POST /api/shops/admin/shops/<shop_id>/process-approval/"""
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def post(self, request, shop_id):
         shop             = get_object_or_404(Shop, id=shop_id)
@@ -748,7 +750,7 @@ class AdminProcessShopApprovalView(APIView):
 
 class AdminReviewDocumentsView(APIView):
     """Admin: Review a single document — POST /api/shops/admin/shops/documents/review/"""
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def post(self, request):
         serializer = DocumentReviewSerializer(data=request.data)
@@ -980,7 +982,8 @@ class CreateOrderView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        from .instalments import plan_terms, build_schedule, listing_is_reserved, InstalmentError
+        from .instalments import (plan_terms, build_schedule, listing_is_reserved, InstalmentError,
+                                  buyer_can_propose, PROPOSAL_HOURS)
         listing_id = request.data.get('listing_id')
         if request.data.get('payment_type', 'installment') != 'installment':
             return Response(
@@ -1020,6 +1023,18 @@ class CreateOrderView(APIView):
         if listing_is_reserved(listing):
             return Response({'detail': 'Someone is already paying for this item in instalments.'}, status=status.HTTP_409_CONFLICT)
 
+        # The buyer's documents are checked by a reviewer before anything is charged,
+        # so they must have submitted an eligibility check first.
+        if not buyer_can_propose(request.user):
+            return Response(
+                {'detail': 'Complete your eligibility check before proposing an instalment plan.',
+                 'code': 'eligibility_required'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if Order.objects.filter(buyer=request.user, listing=listing, status__in=('proposed', 'pending')).exists():
+            return Response({'detail': 'You already have a proposal for this item.', 'code': 'duplicate'},
+                            status=status.HTTP_409_CONFLICT)
+
         total_price = listing.price
         currency = listing.currency or 'USD'
 
@@ -1032,7 +1047,8 @@ class CreateOrderView(APIView):
             payment_type='installment',
             plan=plan,
             fee_percent=fee_percent,
-            status='pending',
+            status='proposed',
+            proposal_expires_at=timezone.now() + timedelta(hours=PROPOSAL_HOURS),
             transfer_group=f"order_{uuid.uuid4().hex[:12]}",
         )
         build_schedule(order, count, interval_days)
@@ -1087,7 +1103,7 @@ class AttachOrderPaymentMethodView(APIView):
 
         with transaction.atomic():
             order = get_object_or_404(Order.objects.select_for_update(), pk=pk, buyer=request.user)
-            if order.status != 'pending':
+            if order.status != 'proposed' or order.stripe_payment_method_id:
                 return Response(
                     {'detail': f"Cannot attach payment method to order in '{order.status}' status."},
                     status=status.HTTP_400_BAD_REQUEST,
@@ -1103,7 +1119,9 @@ class AttachOrderPaymentMethodView(APIView):
                     {'detail': 'No payment customer is linked to this order. Please restart checkout.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            order.save(update_fields=['stripe_payment_method_id', 'stripe_customer_id'])
+            # The proposal is complete now: the seller has a day to accept or decline.
+            order.proposal_expires_at = timezone.now() + timedelta(hours=24)
+            order.save(update_fields=['stripe_payment_method_id', 'stripe_customer_id', 'proposal_expires_at'])
 
             data = {
                 'order_id': order.id,
@@ -1113,18 +1131,37 @@ class AttachOrderPaymentMethodView(APIView):
                 'message': 'Payment method successfully attached to order.',
             }
 
-            # Installment orders wait for admin approval (which charges installment #1).
-            # A full payment has no approval step, so charge it as soon as the card is saved.
-        # The order is complete from the buyer's side now, so tell the seller and buyer.
-        notify(order.shop.owner, 'order_placed', 'New Instalment Order',
-               f'Someone wants to buy {order.listing.title} in instalments. '
-               'We are checking the order and will let you know when it is approved.',
+        plan = order.get_plan_display().lower() if order.plan else 'instalment'
+        notify(order.shop.owner, 'order_placed', 'New Instalment Proposal',
+               f'A buyer proposes to pay for {order.listing.title} in {plan} instalments. '
+               'Accept or decline within 24 hours. Nothing is charged until you accept '
+               'and we have checked the buyer.',
                link='/dashboard/orders', actor=request.user, data={'order_id': str(order.id)})
-        notify(order.buyer, 'order_update', 'Order Submitted',
-               f'Your instalment order for {order.listing.title} is being reviewed. '
-               "We'll let you know once it's approved.",
+        notify(order.buyer, 'order_update', 'Proposal Sent',
+               f'Your instalment proposal for {order.listing.title} was sent to the seller. '
+               "They have 24 hours to answer. Nothing is charged yet.",
                link='/dashboard/orders', data={'order_id': str(order.id)})
         return Response(data, status=status.HTTP_200_OK)
+
+
+class SellerRespondToProposalView(APIView):
+    """
+    POST /api/shops/orders/<pk>/respond/ {action: accept|decline, reason}
+    The seller answers an instalment proposal. After accepting, a reviewer checks the buyer
+    and only then is the first instalment charged.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        from .instalments import respond_to_proposal, InstalmentError
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update().select_related('shop', 'listing', 'buyer'),
+                                      pk=pk, shop__owner=request.user)
+            try:
+                respond_to_proposal(order, request.user, request.data.get('action'), request.data.get('reason', ''))
+            except InstalmentError as exc:
+                return Response({'detail': exc.detail, 'code': exc.code}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(OrderSerializer(order, context={'request': request}).data)
 
 
 class MyOrdersView(generics.ListAPIView):
@@ -1158,7 +1195,7 @@ class AdminProcessOrderApprovalView(APIView):
     and transfers seller net amount to shop's Stripe Connected Account.
     On reject: releases hold / marks order rejected.
     """
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def post(self, request, pk):
         action = request.data.get('action')
@@ -1194,6 +1231,17 @@ class AdminProcessOrderApprovalView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+            if order.buyer_id == request.user.id or order.shop.owner_id == request.user.id:
+                return Response({'detail': "You can't review your own order."}, status=status.HTTP_403_FORBIDDEN)
+
+            # Only buyers whose eligibility check a reviewer approved can buy on instalments.
+            from memberships.models import EligibilityCheck
+            if not EligibilityCheck.objects.filter(user=order.buyer, status='approved').exists():
+                return Response(
+                    {'detail': "Approve the buyer's eligibility check first.", 'code': 'buyer_not_verified'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             # ── Approve flow: Charge installment #1 ──────────────────────────────
             first_installment = order.installments.select_for_update().filter(installment_number=1).first()
             if not first_installment:
@@ -1202,7 +1250,7 @@ class AdminProcessOrderApprovalView(APIView):
                 return Response({'detail': 'First installment is already paid.'}, status=status.HTTP_400_BAD_REQUEST)
 
             from .instalments import reschedule_from_now, after_instalment_paid, listing_is_reserved
-            if listing_is_reserved(order.listing):
+            if listing_is_reserved(order.listing, exclude=order):
                 return Response({'detail': 'This item is already on another instalment plan.'}, status=status.HTTP_409_CONFLICT)
             try:
                 reschedule_from_now(order)
@@ -1231,7 +1279,7 @@ class AdminProcessOrderApprovalView(APIView):
 class AdminOrderListView(generics.ListAPIView):
     """GET /api/shops/admin/orders/?status=pending — all orders, for the admin approval screen."""
     serializer_class = OrderSerializer
-    permission_classes = [IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def get_queryset(self):
         qs = Order.objects.all().prefetch_related('installments', 'listing', 'shop')
@@ -1247,7 +1295,10 @@ class ShopOrdersView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Order.objects.filter(shop__owner=self.request.user).prefetch_related('installments', 'listing', 'shop')
+        # A proposal only reaches the seller once the buyer has saved a card.
+        return (Order.objects.filter(shop__owner=self.request.user)
+                .exclude(status='proposed', stripe_payment_method_id='')
+                .prefetch_related('installments', 'listing', 'shop'))
 
 
 # ── Shop Seller Stripe Connect Onboarding ─────────────────────────────────────

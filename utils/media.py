@@ -23,6 +23,7 @@ from django.views.static import serve
 
 PRIVATE_MEDIA_PREFIXES = (
     'eligibility_documents/',
+    'kyc_documents/',
     'driver_licenses/',
     'plate_photos/',
     'shop_documents/',

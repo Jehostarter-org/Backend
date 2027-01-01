@@ -15,7 +15,7 @@ import logging
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
-from django.db import transaction
+from django.db import models, transaction
 from django.utils import timezone
 
 from notifications.models import Notification
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 CENT = Decimal("0.01")
 INTERVAL_DAYS = {'weekly': 7, 'monthly': 30}
 # Orders that still have money in play and can be cancelled
-CANCELLABLE = ('pending', 'approved', 'in_fulfillment', 'ready_for_collection')
+CANCELLABLE = ('proposed', 'pending', 'approved', 'in_fulfillment', 'ready_for_collection')
 
 
 def q(value) -> Decimal:
@@ -94,12 +94,76 @@ def reschedule_from_now(order: Order):
         inst.save(update_fields=['due_date'])
 
 
-def listing_is_reserved(listing) -> bool:
+def listing_is_reserved(listing, exclude=None) -> bool:
     """An item can only be on one live instalment plan at a time."""
-    return Order.objects.filter(
+    qs = Order.objects.exclude(pk=exclude.pk) if exclude is not None else Order.objects
+    return qs.filter(
         listing=listing,
-        status__in=('approved', 'in_fulfillment', 'ready_for_collection', 'refund_pending'),
+        # 'pending' = the seller accepted and a reviewer is checking the buyer.
+        status__in=('pending', 'approved', 'in_fulfillment', 'ready_for_collection', 'refund_pending'),
     ).exists()
+
+
+# ── proposals ────────────────────────────────────────────────────────────────
+
+PROPOSAL_HOURS = 24
+
+
+def buyer_can_propose(user):
+    """The buyer must have an eligibility check in (not rejected) before proposing."""
+    from memberships.models import EligibilityCheck
+    return EligibilityCheck.objects.filter(user=user).exclude(status='rejected').exists()
+
+
+def respond_to_proposal(order: Order, user, action: str, reason: str = ''):
+    """Seller accepts or declines. Call inside a transaction with the order locked."""
+    now = timezone.now()
+    if order.shop.owner_id != user.id:
+        raise InstalmentError("Only the seller can answer this proposal.", 'forbidden')
+    if order.status != 'proposed' or not order.stripe_payment_method_id:
+        raise InstalmentError("This proposal can't be answered now.", 'not_proposed')
+    if order.proposal_expires_at and order.proposal_expires_at <= now:
+        raise InstalmentError("This proposal has expired.", 'expired')
+    order.seller_responded_at = now
+    title = order.listing.title
+    if action == 'accept':
+        if listing_is_reserved(order.listing, exclude=order):
+            raise InstalmentError("This item is already on another instalment plan.", 'reserved')
+        order.status = 'pending'
+        order.save(update_fields=['status', 'seller_responded_at'])
+        _notify(order.buyer, 'order_update', 'Seller Accepted Your Proposal',
+                f"The seller accepted your instalment plan for {title}. We're now checking your documents; "
+                "nothing is charged until that's done.")
+        return order
+    if action == 'decline':
+        order.status = 'declined'
+        order.rejection_reason = (reason or '')[:1000]
+        order.save(update_fields=['status', 'seller_responded_at', 'rejection_reason'])
+        _notify(order.buyer, 'order_rejected', 'Proposal Declined',
+                f"The seller declined your instalment proposal for {title}. Nothing was charged."
+                + (f" Reason: {reason}" if reason else ''))
+        return order
+    raise InstalmentError('Use "accept" or "decline".', 'bad_action')
+
+
+def expire_proposals(now=None):
+    """Proposals the seller didn't answer in time, or never completed by the buyer."""
+    now = now or timezone.now()
+    stale = Order.objects.filter(status='proposed').filter(
+        models.Q(proposal_expires_at__lte=now)
+        | models.Q(proposal_expires_at__isnull=True, created_at__lte=now - timedelta(hours=PROPOSAL_HOURS))
+    )
+    count = 0
+    for order in stale.select_related('listing', 'buyer'):
+        updated = Order.objects.filter(pk=order.pk, status='proposed').update(status='expired')
+        if not updated:
+            continue
+        count += 1
+        if order.stripe_payment_method_id:
+            _notify(order.buyer, 'order_cancelled', 'Proposal Expired',
+                    f"The seller didn't answer your instalment proposal for {order.listing.title} within a day, "
+                    "so it has expired. Nothing was charged. You can propose again.")
+    return count
 
 
 # ── notifications ────────────────────────────────────────────────────────────

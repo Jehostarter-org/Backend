@@ -40,10 +40,8 @@ class ShopBriefSerializer(serializers.ModelSerializer):
         fields = ['id', 'name', 'country_code', 'city', 'currency', 'logo', 'banner', 'is_verified']
 
     def get_is_verified(self, obj):
-        try:
-            return obj.approval_request.status == 'approved'
-        except Exception:
-            return False
+        # Shown publicly as a badge: the owner's identity was checked by a reviewer.
+        return obj.kyc_status == 'verified'
 
     def get_logo(self, obj):
         request = self.context.get('request')
@@ -172,9 +170,9 @@ class ShopSerializer(serializers.ModelSerializer):
             'id', 'owner', 'owner_username', 'name', 'description',
             'country_code', 'city', 'currency', 'logo', 'banner',
             'whatsapp', 'website', 'is_active', 'is_verified', 'listings_count', 'created_at',
-            'on_hold', 'hold_reason',
+            'on_hold', 'hold_reason', 'kyc_status', 'kyc_deadline',
         ]
-        read_only_fields = ['on_hold', 'hold_reason']
+        read_only_fields = ['on_hold', 'hold_reason', 'is_active', 'kyc_status', 'kyc_deadline']
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
@@ -185,10 +183,8 @@ class ShopSerializer(serializers.ModelSerializer):
         return data
 
     def get_is_verified(self, obj):
-        try:
-            return obj.approval_request.status == 'approved'
-        except Exception:
-            return False
+        # Shown publicly as a badge: the owner's identity was checked by a reviewer.
+        return obj.kyc_status == 'verified'
 
     def get_listings_count(self, obj):
         if hasattr(obj, '_listings_count_annotation'):
@@ -285,7 +281,7 @@ class ShopCreateWithApprovalSerializer(serializers.ModelSerializer):
             country_code=user.current_country,
             currency=settings.COUNTRY_CURRENCY_MAP.get(user.current_country, 'USD'),
             location=user.location,
-            is_active=True,   # immediately active — no review needed
+            is_active=False,  # hidden until the seller's identity is verified
             **validated_data
         )
 
@@ -409,6 +405,7 @@ class OrderSerializer(serializers.ModelSerializer):
             'cancelled_by', 'cancel_reason', 'cancelled_at', 'cancellation_fee',
             'refund_amount', 'refunded_at', 'seller_owed_amount', 'seller_owed_since',
             'my_role', 'cancel_preview', 'created_at', 'updated_at',
+            'proposal_expires_at', 'seller_responded_at',
         ]
         read_only_fields = fields
 
