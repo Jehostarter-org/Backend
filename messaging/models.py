@@ -66,6 +66,28 @@ class Conversation(models.Model):
     def is_support(self):
         return self.service_type == 'support'
 
+    def notification_link(self):
+        """The link stored on this thread's new-message notifications."""
+        return '/support/' if self.is_support() else f'/messages/{self.pk}/'
+
+    def mark_read_for(self, user):
+        """
+        Mark every message the other side sent in this thread as read for
+        `user`, and clear that user's unread new-message notifications for it,
+        so the bell badge and the chat agree. Returns the messages updated.
+        """
+        from django.utils import timezone
+        from notifications.models import Notification
+
+        updated = self.messages.filter(is_read=False).exclude(sender=user).update(is_read=True)
+        Notification.objects.filter(
+            recipient=user,
+            is_read=False,
+            notification_type__in=('direct_message', 'support_message'),
+            link=self.notification_link(),
+        ).update(is_read=True, read_at=timezone.now())
+        return updated
+
     def unread_count_for(self, user):
         qs = self.messages.filter(is_read=False).exclude(sender=user)
         # For a staff member on a support thread, unread = messages from the customer only.
