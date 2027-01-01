@@ -398,6 +398,8 @@ class InstallmentSchedule(models.Model):
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     platform_fee_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     seller_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
+    # Stripe's processing fee for this instalment; taken off before the seller/Jehostarter split
+    card_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     due_date = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS, default='pending')
 

@@ -866,8 +866,9 @@ class AdminListingDeleteView(APIView):
 
 def _charge_installment(order, installment):
     """
-    Charge one installment from the buyer's saved card (off-session), keep the 10%
-    platform fee and transfer the rest to the seller's Stripe Connect account.
+    Charge one installment from the buyer's saved card (off-session). Stripe's card fee
+    comes off first; of the rest Jehostarter keeps the plan's fee (2 % weekly / 3.5 %
+    monthly) and the seller's share is transferred to their Stripe Connect account.
     Raises on any payment failure so the caller can report it; the installment is only
     marked paid when both the authorization and the capture succeeded.
     """
@@ -910,7 +911,7 @@ def _charge_installment(order, installment):
         transfer_group=group,
     )
     try:
-        payment_client.capture_payment(payment_id=payment_id)
+        capture = payment_client.capture_payment(payment_id=payment_id)
     except Exception:
         try:
             payment_client.release_hold(payment_id=payment_id, reason="capture_failed")
@@ -921,8 +922,17 @@ def _charge_installment(order, installment):
             logger.error("Failed to release hold %s after capture failure: %s", payment_id, rel_exc)
         raise
 
+    # Stripe's card fee is taken off first, then the rest is split (seller / Jehostarter fee)
+    from utils.card_fees import card_fee_from_capture, split_after_card_fee
+    card_fee_dec, fee_dec, payout_dec = split_after_card_fee(
+        charge_dec, card_fee_from_capture(capture), order.fee_percent,
+    )
+    fee_amount = float(fee_dec)
+    seller_payout = float(payout_dec)
+
     installment.status = 'paid'
     installment.paid_at = timezone.now()
+    installment.card_fee = card_fee_dec
     installment.platform_fee_amount = fee_dec
     installment.seller_amount = payout_dec
     installment.save()
@@ -957,6 +967,7 @@ def _charge_installment(order, installment):
     return {
         'installment_paid': installment.installment_number,
         'charged_amount': charge_amount,
+        'card_fee': float(card_fee_dec),
         'platform_fee': fee_amount,
         'seller_payout': seller_payout,
         'payment_id': payment_id,

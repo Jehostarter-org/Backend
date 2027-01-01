@@ -249,3 +249,23 @@ class ChaperoneServiceFlowTests(APITestCase):
         self.assertEqual(cd.work_summary, 'Opened bank account, applied for TFN')
         self.assertEqual(r.data['chaperone']['charged'], '181.50')
         self.assertFalse(r.data['chaperone']['capped_at_hold'])
+
+    @patch('utils.payment_client.payment_client.transfer_funds', return_value={'id': 'tr_1'})
+    @patch('utils.payment_client.payment_client.capture_payment',
+           return_value={'status': 'success', 'provider_fee': '6.66'})
+    def test_stripe_card_fee_comes_off_before_the_80_20_split(self, capture, transfer):
+        self.client.patch(self.url, {'status': 'in_progress'}, format='json')
+        cd = self.sr.chaperone_details
+        cd.refresh_from_db()
+        cd.started_at = timezone.now() - timedelta(hours=3, minutes=10)
+        cd.save()
+        r = self.client.patch(self.url, {'status': 'completed', 'km_driven': '20',
+                                         'work_summary': 'Done'}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        # 181.50 - 6.66 = 174.84; Jehostarter 20 % = 34.97; chaperone 139.87
+        self.assertEqual(transfer.call_args.kwargs['amount'], D('139.87'))
+        self.sr.refresh_from_db()
+        self.assertEqual((self.sr.card_fee, self.sr.platform_fee, self.sr.provider_payout),
+                         (D('6.66'), D('34.97'), D('139.87')))
+        self.assertEqual(self.sr.card_fee + self.sr.platform_fee + self.sr.provider_payout, D('181.50'))
+        self.assertEqual(r.data['card_fee'], 6.66)

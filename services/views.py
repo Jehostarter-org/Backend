@@ -953,13 +953,11 @@ class UpdateTripStatusView(APIView):
                 if final_amount > Decimal("0.00"):
                     if chaperone_final is not None:
                         # Country commission (20% in Australia) on hours and petrol.
-                        platform_fee = chaperone_final.platform_fee
+                        commission = chaperone_final.commission_percent
                     else:
-                        # 15% platform commission deduction
-                        platform_fee = (final_amount * Decimal("0.15")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    provider_payout = final_amount - platform_fee
+                        commission = Decimal("15")
                     try:
-                        payment_client.capture_payment(
+                        capture = payment_client.capture_payment(
                             payment_id=sr.payment_id,
                             amount=final_amount,
                         )
@@ -970,7 +968,13 @@ class UpdateTripStatusView(APIView):
                             status=status.HTTP_502_BAD_GATEWAY,
                         )
 
+                    # Stripe's card fee is taken off first; the rest is split by the commission.
+                    from utils.card_fees import card_fee_from_capture, split_after_card_fee
+                    card_fee, platform_fee, provider_payout = split_after_card_fee(
+                        final_amount, card_fee_from_capture(capture), commission,
+                    )
                     sr.payment_status = 'captured'
+                    sr.card_fee = card_fee
                     sr.platform_fee = platform_fee
                     sr.provider_payout = provider_payout
 
@@ -1022,6 +1026,7 @@ class UpdateTripStatusView(APIView):
             'payment_status': sr.payment_status,
             'platform_fee': float(sr.platform_fee) if sr.platform_fee else 0.0,
             'provider_payout': float(sr.provider_payout) if sr.provider_payout else 0.0,
+            'card_fee': float(sr.card_fee) if sr.card_fee else 0.0,
             'message': f'Trip status updated to {mapped_status}',
         }
         if payout_transferred is not None:
