@@ -172,6 +172,14 @@ STATIC_URL  = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
 
+# Uploaded files: private uploads get signed, expiring links and every new
+# upload gets a random name (utils/media.py). Static files keep Django's
+# default storage, as before (STATICFILES_STORAGE is ignored since Django 5.1).
+STORAGES = {
+    'default': {'BACKEND': 'utils.media.SignedMediaStorage'},
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+}
+
 MEDIA_URL  = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
