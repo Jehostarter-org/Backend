@@ -152,6 +152,8 @@ class TestScenarioA_ChaperoneEscort:
             id=101,
             requester=user,
             service_type="chaperone",
+            # Booked before hourly chaperone pricing (no rates on the booking): old flat-price flow.
+            chaperone_details=None,
             price=Decimal("120.00"),
             total_price=Decimal("120.00"),
             currency="USD",
@@ -195,6 +197,8 @@ class TestScenarioA_ChaperoneEscort:
         service_request = MagicMock(
             id=101,
             service_type="chaperone",
+            # Booked before hourly chaperone pricing (no rates on the booking): old flat-price flow.
+            chaperone_details=None,
             provider=provider_user,
             price=Decimal("120.00"),
             total_price=Decimal("120.00"),
@@ -249,6 +253,8 @@ class TestScenarioA_ChaperoneEscort:
             id=101,
             requester=buyer_user,
             service_type="chaperone",
+            # Booked before hourly chaperone pricing (no rates on the booking): old flat-price flow.
+            chaperone_details=None,
             status="accepted",
             payment_id="pay_hold_123",
             payment_status="authorized",
@@ -289,7 +295,7 @@ class TestScenarioB_ShopInstallments:
         buyer_user = MagicMock(is_authenticated=True, email="buyer@shop.com", id=10, stripe_customer_id="cus_buyer_shop",
                                current_country="AU", destination_country="", membership_plan="free")
         shop = MagicMock(id=1, name="Electronics Shop", owner=MagicMock(id=99), stripe_account_id="acct_seller42", stripe_onboarding_completed=True,
-                         country_code="AU")
+                         country_code="AU", on_hold=False)
         listing = MagicMock(id="list_123", shop=shop, price=Decimal("1000.00"), currency="USD", is_available=True)
 
         order_mock = MagicMock(
@@ -305,7 +311,9 @@ class TestScenarioB_ShopInstallments:
 
         with patch("shops.views.get_object_or_404", return_value=listing), \
              patch("shops.views.Order.objects.create", return_value=order_mock), \
-             patch("shops.views.InstallmentSchedule.objects.create"), \
+             patch("shops.instalments.plan_terms", return_value=(4, 7, Decimal("2.00"))), \
+             patch("shops.instalments.build_schedule"), \
+             patch("shops.instalments.listing_is_reserved", return_value=False), \
              patch("utils.payment_client.payment_client.create_setup_intent") as mock_setup_intent, \
              patch("shops.views.OrderSerializer") as mock_serializer_cls:
 
@@ -323,7 +331,7 @@ class TestScenarioB_ShopInstallments:
             payload = {
                 "listing_id": "list_123",
                 "payment_type": "installment",
-                "installments_count": 4,
+                "plan": "weekly",
             }
             req = factory.post("/api/shops/orders/", payload, format="json")
             force_authenticate(req, user=buyer_user)
@@ -373,6 +381,7 @@ class TestScenarioB_ShopInstallments:
             stripe_payment_method_id="pm_saved_card_99",
             transfer_group="",
             installments=MagicMock(),
+            fee_percent=Decimal("10.00"),  # orders from before the instalment plans keep the old 10 % fee
         )
         order_mock.installments.filter.return_value.first.return_value = inst1
 
@@ -380,6 +389,9 @@ class TestScenarioB_ShopInstallments:
 
         with patch("shops.views.transaction.atomic"), \
              patch("shops.views.get_object_or_404", return_value=order_mock), \
+             patch("shops.instalments.reschedule_from_now"), \
+             patch("shops.instalments.after_instalment_paid"), \
+             patch("shops.instalments.listing_is_reserved", return_value=False), \
              patch("utils.payment_client.payment_client.create_payment") as mock_pay, \
              patch("utils.payment_client.payment_client.create_hold") as mock_hold, \
              patch("utils.payment_client.payment_client.capture_payment") as mock_cap, \

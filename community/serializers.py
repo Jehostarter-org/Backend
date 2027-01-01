@@ -6,10 +6,18 @@ from rest_framework import serializers
 from .models import Community, CommunityMember, Post, PostImage, Comment, PostLike, PostReport, Message
 
 
+DELETED_USER = 'Deleted user'
+
+
+def display_username(user):
+    """Name to show for a post, message or group whose account was deleted."""
+    return user.username if user is not None else DELETED_USER
+
+
 class CommunitySerializer(serializers.ModelSerializer):
     member_count     = serializers.ReadOnlyField()
-    creator_username = serializers.ReadOnlyField(source='creator.username')
-    creator          = serializers.CharField(source='creator.pk', read_only=True)
+    creator_username = serializers.SerializerMethodField()
+    creator          = serializers.SerializerMethodField()
     is_member        = serializers.SerializerMethodField()
     is_admin         = serializers.SerializerMethodField()
     require_approval = serializers.BooleanField(default=False)
@@ -94,6 +102,11 @@ class CommunitySerializer(serializers.ModelSerializer):
                 data['cover_image'] = request.build_absolute_uri(cover)
         return data
 
+    def get_creator_username(self, obj):
+        return display_username(obj.creator)
+
+    def get_creator(self, obj):
+        return str(obj.creator_id) if obj.creator_id else None
 
 class CommunityMemberSerializer(serializers.ModelSerializer):
     username        = serializers.ReadOnlyField(source='user.username')
@@ -134,7 +147,7 @@ class PostImageSerializer(serializers.ModelSerializer):
 
 
 class CommentSerializer(serializers.ModelSerializer):
-    author_username = serializers.ReadOnlyField(source='author.username')
+    author_username = serializers.SerializerMethodField()
     replies         = serializers.SerializerMethodField()
 
     class Meta:
@@ -149,13 +162,15 @@ class CommentSerializer(serializers.ModelSerializer):
             ).data
         return []
 
+    def get_author_username(self, obj):
+        return display_username(obj.author)
 
 class PostSerializer(serializers.ModelSerializer):
     images          = PostImageSerializer(many=True, read_only=True)
     comments_count  = serializers.ReadOnlyField(source='comment_count')
     likes_counts    = serializers.ReadOnlyField(source='like_count')
     is_liked        = serializers.SerializerMethodField()
-    author_username = serializers.ReadOnlyField(source='author.username')
+    author_username = serializers.SerializerMethodField()
 
     class Meta:
         model  = Post
@@ -173,6 +188,8 @@ class PostSerializer(serializers.ModelSerializer):
             return obj.likes.filter(user=request.user).exists()
         return False
 
+    def get_author_username(self, obj):
+        return display_username(obj.author)
 
 class PostReportSerializer(serializers.ModelSerializer):
     class Meta:
@@ -184,15 +201,17 @@ class PostReportSerializer(serializers.ModelSerializer):
 # ── Inline preview of the message being replied to ───────────────────────────
 
 class ReplyToPreviewSerializer(serializers.ModelSerializer):
-    sender_username = serializers.ReadOnlyField(source='sender.username')
+    sender_username = serializers.SerializerMethodField()
 
     class Meta:
         model  = Message
         fields = ['id', 'sender_username', 'content']
 
+    def get_sender_username(self, obj):
+        return display_username(obj.sender)
 
 class MessageSerializer(serializers.ModelSerializer):
-    sender_username = serializers.ReadOnlyField(source='sender.username')
+    sender_username = serializers.SerializerMethodField()
     sender_avatar   = serializers.SerializerMethodField()
     attachment_url  = serializers.SerializerMethodField()
     reply_to        = ReplyToPreviewSerializer(read_only=True)
@@ -234,3 +253,6 @@ class MessageSerializer(serializers.ModelSerializer):
                 return request.build_absolute_uri(obj.attachment.url)
             return obj.attachment.url
         return None
+
+    def get_sender_username(self, obj):
+        return display_username(obj.sender)

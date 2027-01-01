@@ -103,7 +103,7 @@ class CommunityType:
     name: auto
     slug: auto
     description: auto
-    creator: UserType
+    creator: Optional[UserType]
     country_code: auto
     visibility: auto
     is_active: auto
@@ -115,7 +115,7 @@ class CommunityType:
 @strawberry_django.type(Comment)
 class CommentType:
     id: auto
-    author: UserType
+    author: Optional[UserType]
     content: auto
     is_deleted: auto
     created_at: auto
@@ -125,7 +125,7 @@ class CommentType:
 class PostType:
     id: auto
     community: CommunityType
-    author: UserType
+    author: Optional[UserType]
     post_type: auto
     content: auto
     video_url: auto

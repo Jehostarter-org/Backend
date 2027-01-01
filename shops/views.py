@@ -7,11 +7,12 @@ from django.db import transaction
 from django.contrib.gis.geos import Point
 from django.contrib.gis.db.models.functions import Distance
 from django.contrib.gis.measure import D
+from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, permissions, filters, status
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
@@ -198,7 +199,7 @@ class ShopListingListCreateView(generics.ListCreateAPIView):
     def get_queryset(self):
         request   = self.request
         user      = request.user if request.user.is_authenticated else None
-        qs        = ShopListing.objects.select_related('shop', 'category').prefetch_related('images').filter(is_available=True, is_deleted=False)
+        qs        = ShopListing.objects.select_related('shop', 'category').prefetch_related('images').filter(is_available=True, is_deleted=False, shop__on_hold=False)
         try:
             radius_km = float(request.query_params.get('radius', DEFAULT_RADIUS_KM))
         except (ValueError, TypeError):
@@ -230,6 +231,14 @@ class ShopListingListCreateView(generics.ListCreateAPIView):
                 pass
 
         return qs
+
+    def create(self, request, *args, **kwargs):
+        # Checked before the form, so a held seller sees why rather than a validation error
+        if getattr(getattr(request.user, 'shop', None), 'on_hold', False):
+            raise PermissionDenied(
+                "Your shop is on hold until you repay a refund you owe, so you can't add listings right now."
+            )
+        return super().create(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -353,7 +362,10 @@ class ShopListingDetailView(generics.RetrieveUpdateDestroyAPIView):
     def get_object(self):
         listing = super().get_object()
         user = self.request.user
-        if user.is_authenticated and listing.shop.owner_id != user.id:
+        is_owner = user.is_authenticated and listing.shop.owner_id == user.id
+        if listing.shop.on_hold and not is_owner and not getattr(user, 'is_staff', False):
+            raise Http404
+        if user.is_authenticated and not is_owner:
             require_country_access(user, listing.shop.country_code)
         return listing
 
@@ -385,6 +397,12 @@ class BoostListingView(APIView):
             )
         except ShopListing.DoesNotExist:
             return Response({'detail': 'Listing not found.'}, status=404)
+        if listing.shop.on_hold:
+            return Response(
+                {'detail': "Your shop is on hold until you repay a refund you owe, so listings can't be boosted.",
+                 'code': 'shop_on_hold'},
+                status=status.HTTP_409_CONFLICT,
+            )
         serializer = BoostRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         duration_days = serializer.validated_data.get('duration_days', 7)
@@ -463,7 +481,7 @@ class BoostedListingsView(generics.ListAPIView):
     def get_queryset(self):
         user = self.request.user
         qs = ShopListing.objects.filter(
-            is_boosted=True, is_available=True, boost_expires_at__gt=timezone.now(),
+            is_boosted=True, is_available=True, boost_expires_at__gt=timezone.now(), shop__on_hold=False,
         ).select_related('shop', 'category').prefetch_related('images')
 
         qs = qs.filter(_country_scope_filter(user))
@@ -823,9 +841,10 @@ def _charge_installment(order, installment):
     from decimal import Decimal, ROUND_HALF_UP
     from utils.payment_client import payment_client
 
+    from .instalments import split_amount
     charge_dec = Decimal(str(installment.amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    fee_dec = (charge_dec * Decimal("0.10")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    payout_dec = charge_dec - fee_dec
+    # Jehostarter's instalment fee comes out of the seller's share (2 % weekly / 5 % monthly by default)
+    fee_dec, payout_dec = split_amount(charge_dec, order.fee_percent)
     charge_amount = float(charge_dec)
     fee_amount = float(fee_dec)
     seller_payout = float(payout_dec)
@@ -879,7 +898,7 @@ def _charge_installment(order, installment):
     shop = order.shop
     if shop.stripe_account_id:
         try:
-            payment_client.transfer_funds(
+            tr = payment_client.transfer_funds(
                 destination_account=shop.stripe_account_id,
                 amount=payout_dec,
                 currency=order.currency or 'USD',
@@ -892,6 +911,10 @@ def _charge_installment(order, installment):
                 },
             )
             transferred = True
+            transfer_id = (tr or {}).get('provider_transfer_id') or (tr or {}).get('id') or ''
+            if isinstance(transfer_id, str) and transfer_id:
+                installment.transfer_id = transfer_id
+                installment.save(update_fields=['transfer_id'])
         except Exception as tr_exc:
             logger.error(
                 "Seller transfer failed for captured installment %s (payment %s): %s",
@@ -940,22 +963,27 @@ def _shop_can_receive_payouts(shop):
 class CreateOrderView(APIView):
     """
     POST /api/shops/orders/
-    Creates a new shop order (full or installment).
-    For installments, generates payment schedule and initiates a SetupIntent to save the card for off-session billing.
+    Starts an instalment purchase (the only kind of purchase that goes through Jehostarter;
+    full-price sales are arranged directly between buyer and seller).
+    Body: listing_id, plan ('weekly' | 'monthly').
+    Creates the schedule and a SetupIntent so the card can be charged off-session.
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        from .instalments import plan_terms, build_schedule, listing_is_reserved, InstalmentError
         listing_id = request.data.get('listing_id')
-        payment_type = request.data.get('payment_type', 'installment')
-        if payment_type not in ('full', 'installment'):
-            return Response({'detail': "payment_type must be 'full' or 'installment'."}, status=status.HTTP_400_BAD_REQUEST)
+        if request.data.get('payment_type', 'installment') != 'installment':
+            return Response(
+                {'detail': "Jehostarter only handles instalment plans. To pay in full, contact the seller directly.",
+                 'code': 'contact_seller'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        plan = request.data.get('plan') or request.data.get('interval') or 'monthly'
         try:
-            installments_count = int(request.data.get('installments_count', 4))
-        except (TypeError, ValueError):
-            installments_count = 4
-        # 'weekly' -> due every 7 days, anything else (default 'monthly') -> every 30 days
-        interval_days = 7 if request.data.get('interval') == 'weekly' else 30
+            count, interval_days, fee_percent = plan_terms(plan)
+        except InstalmentError as exc:
+            return Response({'detail': exc.detail, 'code': exc.code}, status=status.HTTP_400_BAD_REQUEST)
 
         listing = get_object_or_404(
             ShopListing,
@@ -968,6 +996,9 @@ class CreateOrderView(APIView):
         if listing.shop.owner == request.user:
             return Response({'detail': 'You cannot purchase items from your own shop.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        if getattr(listing.shop, 'on_hold', False):
+            return Response({'detail': "This shop isn't taking orders right now."}, status=status.HTTP_409_CONFLICT)
+
         # Buying from another country needs that country on the user's plan.
         require_country_access(request.user, listing.shop.country_code)
 
@@ -976,6 +1007,9 @@ class CreateOrderView(APIView):
                 {'detail': 'This seller has not finished setting up payouts yet, so this item cannot be purchased right now. Please try again later.'},
                 status=status.HTTP_409_CONFLICT,
             )
+
+        if listing_is_reserved(listing):
+            return Response({'detail': 'Someone is already paying for this item in instalments.'}, status=status.HTTP_409_CONFLICT)
 
         total_price = listing.price
         currency = listing.currency or 'USD'
@@ -986,33 +1020,13 @@ class CreateOrderView(APIView):
             listing=listing,
             total_price=total_price,
             currency=currency,
-            payment_type=payment_type,
+            payment_type='installment',
+            plan=plan,
+            fee_percent=fee_percent,
             status='pending',
             transfer_group=f"order_{uuid.uuid4().hex[:12]}",
         )
-
-        installments_data = []
-        # A full payment is simply one installment for the whole amount, so both kinds
-        # of order go through the same charge path.
-        if payment_type in ('full', 'installment'):
-            count = 1 if payment_type == 'full' else max(1, min(installments_count, 12))
-            total_dec = Decimal(str(total_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            base_amt = (total_dec / Decimal(count)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            for i in range(1, count + 1):
-                amt = base_amt if i < count else (total_dec - (base_amt * Decimal(count - 1)))
-                due_date = timezone.now() + timedelta(days=interval_days * (i - 1))
-                fee = (amt * Decimal("0.10")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                seller_net = amt - fee
-                inst = InstallmentSchedule.objects.create(
-                    order=order,
-                    installment_number=i,
-                    amount=amt,
-                    platform_fee_amount=fee,
-                    seller_amount=seller_net,
-                    due_date=due_date,
-                    status='pending',
-                )
-                installments_data.append(inst)
+        build_schedule(order, count, interval_days)
 
         client_secret = None
         customer_id = ''
@@ -1044,7 +1058,7 @@ class CreateOrderView(APIView):
             )
 
         return Response({
-            'order': OrderSerializer(order).data,
+            'order': OrderSerializer(order, context={'request': request}).data,
             'client_secret': client_secret,
             'customer_id': customer_id,
         }, status=status.HTTP_201_CREATED)
@@ -1092,19 +1106,6 @@ class AttachOrderPaymentMethodView(APIView):
 
             # Installment orders wait for admin approval (which charges installment #1).
             # A full payment has no approval step, so charge it as soon as the card is saved.
-            if order.payment_type == 'full' and order.status == 'pending':
-                installment = order.installments.select_for_update().filter(installment_number=1).first()
-                if installment and installment.status != 'paid':
-                    try:
-                        data.update(_charge_installment(order, installment))
-                        order.status = 'approved'
-                        order.save(update_fields=['status'])
-                        data['status'] = order.status
-                        data['message'] = 'Payment successful.'
-                    except Exception as exc:
-                        logger.error("Full payment failed for Order %s: %s", order.id, exc)
-                        return Response({'detail': "Payment could not be processed. Please check your card details or try another card."}, status=status.HTTP_502_BAD_GATEWAY)
-
         return Response(data, status=status.HTTP_200_OK)
 
 
@@ -1178,10 +1179,16 @@ class AdminProcessOrderApprovalView(APIView):
             if first_installment.status == 'paid':
                 return Response({'detail': 'First installment is already paid.'}, status=status.HTTP_400_BAD_REQUEST)
 
+            from .instalments import reschedule_from_now, after_instalment_paid, listing_is_reserved
+            if listing_is_reserved(order.listing):
+                return Response({'detail': 'This item is already on another instalment plan.'}, status=status.HTTP_409_CONFLICT)
             try:
+                reschedule_from_now(order)
+                first_installment.refresh_from_db()
                 result = _charge_installment(order, first_installment)
                 order.status = 'approved'
                 order.save(update_fields=['status'])
+                after_instalment_paid(order)
                 return Response({
                     'order_id': order.id,
                     'status': order.status,
@@ -1216,6 +1223,74 @@ class ShopOrdersView(generics.ListAPIView):
 
 
 # ── Shop Seller Stripe Connect Onboarding ─────────────────────────────────────
+
+class CancelOrderView(APIView):
+    """
+    POST /api/shops/orders/<pk>/cancel/   body: {"reason": "..."}
+    The buyer (refund minus the cancellation fee) or the seller (full refund) cancels an
+    instalment order. Staff can cancel too (full refund). Money is pulled back from the
+    seller first; the buyer is refunded once that succeeds.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        from .instalments import cancel_order, InstalmentError
+        user = request.user
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update().select_related('shop', 'listing'), pk=pk)
+            if order.buyer_id == user.id:
+                by = 'buyer'
+            elif order.shop.owner_id == user.id:
+                by = 'seller'
+            elif user.is_staff:
+                by = 'admin'
+            else:
+                raise Http404
+            try:
+                cancel_order(order, by, user=user if by != 'admin' else None, reason=request.data.get('reason', ''))
+            except InstalmentError as exc:
+                return Response({'detail': exc.detail, 'code': exc.code}, status=status.HTTP_400_BAD_REQUEST)
+        order.refresh_from_db()
+        return Response(OrderSerializer(order, context={'request': request}).data, status=status.HTTP_200_OK)
+
+
+class ConfirmCollectionView(APIView):
+    """POST /api/shops/orders/<pk>/confirm-collection/ — buyer confirms they collected a fully paid item."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        from .instalments import confirm_collection, InstalmentError
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update().select_related('shop', 'listing'),
+                                      pk=pk, buyer=request.user)
+            try:
+                confirm_collection(order, request.user)
+            except InstalmentError as exc:
+                return Response({'detail': exc.detail, 'code': exc.code}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(OrderSerializer(order, context={'request': request}).data, status=status.HTTP_200_OK)
+
+
+class AdminMarkSellerRepaidView(APIView):
+    """
+    POST /api/shops/admin/orders/<pk>/seller-repaid/
+    Admin confirms the seller repaid a refund outside Stripe (e.g. bank transfer):
+    the buyer is refunded now and the shop's hold is lifted if nothing else is owed.
+    """
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pk):
+        from .instalments import mark_seller_repaid, InstalmentError
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update().select_related('shop', 'listing'), pk=pk)
+            try:
+                refunded = mark_seller_repaid(order)
+            except InstalmentError as exc:
+                return Response({'detail': exc.detail, 'code': exc.code}, status=status.HTTP_400_BAD_REQUEST)
+        order.refresh_from_db()
+        data = OrderSerializer(order, context={'request': request}).data
+        data['buyer_refunded'] = refunded
+        return Response(data, status=status.HTTP_200_OK)
+
 
 class ShopStripeConnectOnboardingView(APIView):
     """

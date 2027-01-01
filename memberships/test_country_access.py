@@ -118,7 +118,7 @@ class CountryAccessApiTest(TestCase):
         self.assertEqual(response.json()["code"], "country_not_available")
 
     def test_ordering_from_destination_needs_gold(self):
-        body = {"listing_id": self.listing["AU"].pk, "payment_type": "full"}
+        body = {"listing_id": self.listing["AU"].pk, "plan": "monthly"}
         response = self.client_for(self.regular).post("/api/shops/orders/", body, format="json")
         self.assertEqual(response.status_code, 403)
         # Gold passes the country rule (the seller's payout setup is checked next).

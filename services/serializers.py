@@ -52,9 +52,25 @@ class ChaperoneServiceSerializer(serializers.ModelSerializer):
         allow_empty=False,
     )
 
+    expected_hours = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True)
+    is_full_day    = serializers.BooleanField(required=False, default=False)
+
     class Meta:
         model = ChaperoneService
-        fields = ['id', 'help_type', 'location', 'address']
+        fields = [
+            'id', 'help_type', 'location', 'address',
+            'expected_hours', 'is_full_day',
+            'hourly_rate', 'per_km_rate', 'commission_percent', 'min_hours', 'full_day_hours',
+            'hold_amount', 'distance_to_location_km',
+            'started_at', 'finished_at', 'billed_minutes', 'km_driven', 'work_summary',
+            'hours_amount', 'km_amount',
+        ]
+        read_only_fields = [
+            'hourly_rate', 'per_km_rate', 'commission_percent', 'min_hours', 'full_day_hours',
+            'hold_amount', 'distance_to_location_km',
+            'started_at', 'finished_at', 'billed_minutes', 'km_driven', 'work_summary',
+            'hours_amount', 'km_amount',
+        ]
 
 
 class TemporaryHousingSerializer(serializers.ModelSerializer):
@@ -82,7 +98,8 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'requester', 'provider', 'provider_name', 'requester_name', 'service_type',
             'description', 'country_code', 'city', 'scheduled_at', 'status',
-            'price', 'currency', 'payment_status', 'notes', 'created_at', 'updated_at',
+            'price', 'currency', 'payment_status', 'platform_fee', 'provider_payout',
+            'notes', 'created_at', 'updated_at',
             'pickup_address', 'pickup_latitude', 'pickup_longitude',
             'arrival_address', 'arrival_latitude', 'arrival_longitude',
             'distance_km', 'estimated_duration_min',
@@ -95,6 +112,7 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id', 'requester', 'provider', 'status', 'price', 'currency', 'payment_status',
+            'platform_fee', 'provider_payout',
             'created_at', 'updated_at',
             'distance_km', 'estimated_duration_min',
             'distance_price_multiplier', 'original_base_price',

@@ -169,6 +169,8 @@ class CommunityAdmin(admin.ModelAdmin):
     inlines = [CommunityMemberInline, CommunityInviteInline]
     
     def creator_link(self, obj):
+        if obj.creator is None:
+            return 'Deleted user'
         url = reverse('admin:users_user_change', args=[obj.creator.id])
         return format_html('<a href="{}">{}</a>', url, obj.creator.get_full_name() or obj.creator.username)
     creator_link.short_description = 'Creator'
@@ -181,15 +183,20 @@ class CommunityAdmin(admin.ModelAdmin):
     
     actions = ['activate_communities', 'deactivate_communities', 'reset_stats']
     
+    def has_delete_permission(self, request, obj=None):
+        # Erasing a group also erases all its messages and posts. Use
+        # "Delete (hide) selected communities" instead, which can be undone.
+        return False
+
     def activate_communities(self, request, queryset):
-        updated = queryset.update(is_active=True)
-        self.message_user(request, f'{updated} communities activated.')
-    activate_communities.short_description = 'Activate selected communities'
+        updated = queryset.update(is_active=True, deleted_at=None, deleted_by=None)
+        self.message_user(request, f'{updated} communities activated (restored).')
+    activate_communities.short_description = 'Activate / restore selected communities'
     
     def deactivate_communities(self, request, queryset):
-        updated = queryset.update(is_active=False)
-        self.message_user(request, f'{updated} communities deactivated.')
-    deactivate_communities.short_description = 'Deactivate selected communities'
+        updated = queryset.update(is_active=False, deleted_at=timezone.now(), deleted_by=request.user)
+        self.message_user(request, f'{updated} communities hidden. Their messages and posts are kept; use "Activate" to restore.')
+    deactivate_communities.short_description = 'Delete (hide) selected communities'
     
     def reset_stats(self, request, queryset):
         for community in queryset:
@@ -380,6 +387,8 @@ class PostAdmin(admin.ModelAdmin):
     community_link.short_description = 'Community'
     
     def author_link(self, obj):
+        if obj.author is None:
+            return 'Deleted user'
         url = reverse('admin:users_user_change', args=[obj.author.id])
         return format_html('<a href="{}">{}</a>', url, obj.author.get_full_name() or obj.author.username)
     author_link.short_description = 'Author'
@@ -496,6 +505,8 @@ class CommentAdmin(admin.ModelAdmin):
     post_link.short_description = 'Post'
     
     def author_link(self, obj):
+        if obj.author is None:
+            return 'Deleted user'
         url = reverse('admin:users_user_change', args=[obj.author.id])
         return format_html('<a href="{}">{}</a>', url, obj.author.get_full_name() or obj.author.username)
     author_link.short_description = 'Author'
@@ -733,6 +744,8 @@ class MessageAdmin(admin.ModelAdmin):
     community_link.short_description = 'Community'
     
     def sender_link(self, obj):
+        if obj.sender is None:
+            return 'Deleted user'
         url = reverse('admin:users_user_change', args=[obj.sender.id])
         return format_html('<a href="{}">{}</a>', url, obj.sender.get_full_name() or obj.sender.username)
     sender_link.short_description = 'Sender'

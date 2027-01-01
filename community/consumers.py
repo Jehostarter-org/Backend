@@ -16,6 +16,7 @@ Supported server → client message types
   { "type": "message_deleted", "message_id": "<id>", "deleted_by": "<user_id>" }
 """
 
+from django.utils import timezone
 import json
 import logging
 from channels.generic.websocket import AsyncWebsocketConsumer
@@ -207,6 +208,7 @@ class CommunityConsumer(AsyncWebsocketConsumer):
     def _is_member(self):
         return CommunityMember.objects.filter(
             community_id=self.community_id,
+            community__is_active=True,
             user=self.user,
             is_banned=False,
             status='approved',
@@ -226,7 +228,7 @@ class CommunityConsumer(AsyncWebsocketConsumer):
                 )
                 reply_to_preview = {
                     'id':              str(reply_to_obj.id),
-                    'sender_username': reply_to_obj.sender.username,
+                    'sender_username': reply_to_obj.sender.username if reply_to_obj.sender else 'Deleted user',
                     'content':         (reply_to_obj.content or '')[:80],
                 }
             except Message.DoesNotExist:
@@ -265,7 +267,9 @@ class CommunityConsumer(AsyncWebsocketConsumer):
             return 'forbidden'
 
         message.is_deleted = True
-        message.save(update_fields=['is_deleted'])
+        message.deleted_at = timezone.now()
+        message.deleted_by = self.user
+        message.save(update_fields=['is_deleted', 'deleted_at', 'deleted_by'])
         return 'ok'
 
     @database_sync_to_async

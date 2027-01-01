@@ -80,7 +80,7 @@ def test_boost_listing_initiates_checkout_instead_of_free_approval():
     """Phase A1: BoostListingView must initiate payment and keep approved=False."""
     factory = APIRequestFactory()
     user = MagicMock(id="01SELLER_00000000000000000", email="seller@test.com", is_authenticated=True)
-    listing = MagicMock(id="01LIST_1", shop=MagicMock(currency="USD"))
+    listing = MagicMock(id="01LIST_1", shop=MagicMock(currency="USD", on_hold=False))
     boost = MagicMock(id="01BOOST_1", duration_days=7)
 
     with patch("shops.views.ShopListing.objects.select_related") as mock_qs, \
@@ -176,6 +176,7 @@ def test_charge_installment_uses_installment_resource_and_saves_payment_id_early
         stripe_customer_id="cus_1",
         stripe_payment_method_id="pm_1",
         shop=MagicMock(id="01SHOP_1", stripe_account_id="acct_1"),
+        fee_percent=Decimal("5.00"),
     )
     inst = MagicMock(id="01INST_1", installment_number=1, amount=Decimal("100.00"), payment_id="")
 
