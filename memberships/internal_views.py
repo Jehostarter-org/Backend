@@ -221,12 +221,17 @@ class InternalPaymentCallbackView(APIView):
                         boost.save()
 
                         listing = boost.listing
+                        # Buying again while a boost is running adds the days on, rather than losing what's left.
+                        now = timezone.now()
+                        start = listing.boost_expires_at if (
+                            listing.is_boosted and listing.boost_expires_at and listing.boost_expires_at > now
+                        ) else now
                         listing.is_boosted = True
-                        listing.boost_expires_at = timezone.now() + timedelta(days=boost.duration_days)
+                        listing.boost_expires_at = start + timedelta(days=boost.duration_days)
                         listing.save()
                         logger.info(f"Approved boost {boost.id} for listing {listing.id}")
                         notify(boost.user, 'boost_approved', 'Boost Started',
-                               f'"{listing.title}" is boosted for {boost.duration_days} days and will show at the top of the marketplace.',
+                               f'"{listing.title}" is boosted until {listing.boost_expires_at:%d %b %Y} and shows above other listings.',
                                link='/dashboard/sellers-product', data={'listing_id': str(listing.id), 'boost_id': str(boost.id)})
                     else:
                         logger.warning(f"Boost request {resource_id} not found for payment {payment_id}")
