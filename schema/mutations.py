@@ -302,17 +302,18 @@ class Mutation:
             service.notes = input.notes
         service.save()
 
+        prefix = 'chaperone' if service.service_type == 'chaperone' else 'pickup'
         notif_type_map = {
-            'accepted':    'service_accepted',
-            'in_progress': 'service_updated',
-            'completed':   'service_completed',
-            'cancelled':   'service_cancelled',
+            'accepted':    f'{prefix}_accepted',
+            'in_progress': f'{prefix}_update',
+            'completed':   f'{prefix}_completed',
+            'cancelled':   f'{prefix}_cancelled',
         }
 
         notif = Notification.objects.create(
             recipient=service.requester,
             actor=user,
-            notification_type=notif_type_map.get(input.status, 'service_updated'),
+            notification_type=notif_type_map.get(input.status, f'{prefix}_update'),
             title=f'Your {service.get_service_type_display()} is {input.status}',
             message=input.notes or f'Status updated to {input.status}',
             link=f'/services/{service.id}',

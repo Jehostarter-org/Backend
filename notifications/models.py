@@ -2,6 +2,8 @@ from ulid import ULID
 from django.db import models
 from django.conf import settings
 
+from . import types as notification_types
+
 
 def generate_ulid():
     return str(ULID())
@@ -11,29 +13,8 @@ class Notification(models.Model):
     """All activity notifications across the platform."""
     id = models.CharField(primary_key=True, max_length=26, default=generate_ulid, editable=False)
 
-    NOTIF_TYPES = [
-        ('community_post',    'New Community Post'),
-        ('community_message', 'New Community Message'),
-        ('community_join_request', 'Community Join Request'),
-        ('community_join_result',  'Community Join Result'),
-        ('comment',           'Comment on Post'),
-        ('like',              'Post Liked'),
-        ('mention',           'You were Mentioned'),
-        ('community_invite',  'Community Invite'),
-        ('service_accepted',  'Service Accepted'),
-        ('service_updated',   'Service Updated'),
-        ('service_completed', 'Service Completed'),
-        ('service_cancelled', 'Service Cancelled'),
-        ('shop_inquiry',      'Shop Inquiry'),
-        ('boost_approved',    'Boost Approved'),
-        ('boost_expired',     'Boost Expired'),
-        ('membership_expiry', 'Membership Expiring Soon'),
-        ('membership_expired','Membership Expired'),
-        ('pickup_reminder',   'Airport Pickup Reminder'),
-        ('direct_message',    'Direct Message'), 
-        ('support_message',   'Support Message'),
-        ('system',            'System Notification'),
-    ]
+    # Every type and its category lives in notifications/types.py.
+    NOTIF_TYPES = notification_types.CHOICES
 
     recipient         = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='notifications')
     actor             = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='sent_notifications')
@@ -45,6 +26,10 @@ class Notification(models.Model):
     link              = models.CharField(max_length=300, blank=True)
     data              = models.JSONField(null=True, blank=True)
     created_at        = models.DateTimeField(auto_now_add=True)
+
+    @property
+    def category(self):
+        return notification_types.CATEGORY.get(self.notification_type, notification_types.ACCOUNT)
 
     class Meta:
         db_table = 'notifications'
