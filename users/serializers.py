@@ -306,6 +306,12 @@ class AdminProfileSerializer(serializers.ModelSerializer):
 class UserProfileSerializer(serializers.ModelSerializer):
     currency        = serializers.ReadOnlyField()   # from @property
     membership_plan = serializers.ReadOnlyField()   # from @property
+    # Staff who review identity documents (see verification/permissions.py).
+    is_kyc_reviewer = serializers.SerializerMethodField()
+
+    def get_is_kyc_reviewer(self, obj):
+        from verification.permissions import is_kyc_reviewer
+        return is_kyc_reviewer(obj)
 
     class Meta:
         model  = User
@@ -316,7 +322,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'birth_country', 'current_country', 'destination_country',
             'city', 'state_province', 'migration_status',
             'currency', 'membership_plan',
-            'accepted_terms', 'accepted_terms_at', 'created_at',
+            'accepted_terms', 'accepted_terms_at', 'created_at', 'is_kyc_reviewer',
         ]
         read_only_fields = [
             'id', 'is_verified', 'is_active', 'currency', 'membership_plan', 'created_at',

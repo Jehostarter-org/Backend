@@ -9,7 +9,7 @@ from .views import (
     AdminAllShopApprovalsView, AdminShopApprovalDetailView,
     AdminProcessShopApprovalView, AdminReviewDocumentsView, AdminShopStatsView,
     AdminListingListView, AdminListingDeleteView,
-    CreateOrderView, AttachOrderPaymentMethodView, MyOrdersView, OrderDetailView,
+    CreateOrderView, AttachOrderPaymentMethodView, SellerRespondToProposalView, MyOrdersView, OrderDetailView,
     AdminProcessOrderApprovalView, AdminOrderListView, ShopOrdersView, ShopStripeConnectOnboardingView, ShopStripeConnectStatusView,
     CancelOrderView, ConfirmCollectionView, AdminMarkSellerRepaidView,
 )
@@ -65,6 +65,7 @@ urlpatterns = [
     path('orders/my/', MyOrdersView.as_view(), name='my_orders'),
     path('orders/shop/', ShopOrdersView.as_view(), name='shop_orders'),
     path('orders/<str:pk>/payment-method/', AttachOrderPaymentMethodView.as_view(), name='attach_order_payment_method'),
+    path('orders/<str:pk>/respond/', SellerRespondToProposalView.as_view(), name='respond_order_proposal'),
     path('orders/<str:pk>/cancel/', CancelOrderView.as_view(), name='cancel_order'),
     path('orders/<str:pk>/confirm-collection/', ConfirmCollectionView.as_view(), name='confirm_order_collection'),
     path('orders/<str:pk>/', OrderDetailView.as_view(), name='order_detail'),

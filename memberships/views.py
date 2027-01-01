@@ -10,6 +10,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from notifications.service import notify
+from verification.permissions import IsKycReviewer
 from .models import EligibilityCheck, EligibilityDocument, MembershipPlan, UserMembership
 from .services import MembershipPurchaseBlocked, activate_membership, check_can_buy
 from .serializers import (
@@ -258,8 +259,8 @@ class BaseEligibilityCheckView(APIView):
     def post(self, request):
         user = request.user
 
-        # ── Reject if user already submitted ────────────────────────────────
-        if EligibilityCheck.objects.filter(user=user).exists():
+        # ── One live submission per person. After a rejection they may submit again.
+        if EligibilityCheck.objects.filter(user=user).exclude(status='rejected').exists():
             return Response(
                 {'detail': 'You have already submitted an eligibility check. Only one submission is allowed.'},
                 status=status.HTTP_409_CONFLICT,
@@ -310,32 +311,15 @@ class BaseEligibilityCheckView(APIView):
                         file=f,
                     )
 
-        # Simple eligibility logic
-        check = self._evaluate_eligibility(check)
+        # Nothing is decided automatically: a reviewer checks the documents.
+        if not check.documents.exists():
+            check.delete()
+            return Response({'detail': 'Upload at least one document.', 'code': 'no_documents'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        check.status = 'pending'
+        check.save(update_fields=['status'])
 
         return Response(EligibilityCheckSerializer(check).data, status=status.HTTP_201_CREATED)
-
-    def _evaluate_eligibility(self, check):
-        documents = list(check.documents.all())
-        doc_count = len(documents)
-
-        if doc_count == 0:
-            check.status = 'rejected'
-            check.save()
-            return check
-
-        # Mock verification: accept as approved if at least required docs present
-        if check.pathway == 'a' and doc_count >= 4:
-            check.status = 'approved'
-        elif check.pathway == 'a':
-            check.status = 'conditionally_approved'
-        elif check.pathway == 'b' and doc_count >= 2:
-            check.status = 'conditionally_approved'
-        else:
-            check.status = 'rejected'
-
-        check.save()
-        return check
 
 
 class CheckEligibilityExistsView(APIView):
@@ -358,7 +342,7 @@ class AdminEligibilityListAllView(generics.ListAPIView):
     GET /api/plan/admin/eligibility/?status=<status>&pathway=<a|b>
     """
     serializer_class = AdminEligibilityListSerializer
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def get_queryset(self):
         qs = EligibilityCheck.objects.select_related('user')
@@ -377,7 +361,7 @@ class AdminEligibilityDetailView(generics.RetrieveAPIView):
     GET /api/plan/admin/eligibility/<id>/
     """
     serializer_class = AdminEligibilityDetailSerializer
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
     lookup_field = 'id'
     lookup_url_kwarg = 'pk'
     queryset = EligibilityCheck.objects.select_related('user').prefetch_related('documents')
@@ -389,7 +373,7 @@ class AdminProcessEligibilityView(APIView):
     POST /api/plan/admin/eligibility/<id>/process/
     Body: { action: 'approve' | 'reject', notes?: string }
     """
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def post(self, request, pk):
         check = get_object_or_404(EligibilityCheck, pk=pk)
@@ -440,7 +424,7 @@ class AdminEligibilityStatsView(APIView):
 
     GET /api/plan/admin/eligibility/stats/
     """
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def get(self, request):
         def count(**kw):
@@ -451,7 +435,6 @@ class AdminEligibilityStatsView(APIView):
             'pending': count(status='pending'),
             'processing': count(status='processing'),
             'approved': count(status='approved'),
-            'conditionally_approved': count(status='conditionally_approved'),
             'rejected': count(status='rejected'),
             'by_pathway': {
                 'destination': count(pathway='a'),

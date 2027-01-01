@@ -96,7 +96,6 @@ class EligibilityCheck(models.Model):
         ('pending', 'Pending'),
         ('processing', 'Processing'),
         ('approved', 'Approved'),
-        ('conditionally_approved', 'Conditionally Approved'),
         ('rejected', 'Rejected'),
     ]
 

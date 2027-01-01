@@ -25,7 +25,7 @@ class ChaperoneListHidesPrivateDetailsTests(APITestCase):
                                         current_country='AU', city='Sydney')
         ServiceProviderProfile.objects.create(
             user=chap, service_type='chaperone', country_code='AU', city='Sydney',
-            approval_status='approved', is_active=True, first_name='Cara', last_name='Chap',
+            approval_status='approved', kyc_status='verified', is_active=True, first_name='Cara', last_name='Chap',
             national_identity_number='NIN123', tax_file_number_reference='TFN999',
             sim_card_reference='SIM1', emergency_contact='+61400000000',
             phone_number='+61411111111', home_base_location='1 Secret St',

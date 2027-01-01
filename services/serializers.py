@@ -159,7 +159,7 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
             'rating': float(profile.rating),
             'total_trips': profile.total_trips,
             'phone': user.phone or '',
-            'is_verified': profile.approval_status == 'approved',
+            'is_verified': profile.kyc_status == 'verified',
         }
 
     def get_review(self, obj):
@@ -223,6 +223,10 @@ class ServiceReviewSerializer(serializers.ModelSerializer):
 
 class ServiceProviderProfileSerializer(serializers.ModelSerializer):
     full_name = serializers.SerializerMethodField()
+    is_verified = serializers.SerializerMethodField()
+
+    def get_is_verified(self, obj):
+        return obj.kyc_status == 'verified'
     user_email = serializers.EmailField(source='user.email', read_only=True)
 
     class Meta:
@@ -250,11 +254,12 @@ class ServiceProviderProfileSerializer(serializers.ModelSerializer):
             'offers_translation_service', 'offers_registration_service',
             'is_immigration_officer',
             'full_name',
+            'offers_transport', 'kyc_status', 'kyc_reason', 'kyc_deadline', 'is_verified',
         ]
         read_only_fields = [
             'id', 'user', 'is_active', 'approval_status', 'rejection_reason',
             'reviewed_at', 'registered_at', 'total_trips', 'rating',
-            'total_reviews',
+            'total_reviews', 'kyc_status', 'kyc_reason', 'kyc_deadline',
         ]
 
     def get_full_name(self, obj):
@@ -285,7 +290,7 @@ class PublicProviderSerializer(serializers.ModelSerializer):
         return obj.user.get_full_name() or obj.user.username
 
     def get_is_verified(self, obj):
-        return obj.approval_status == 'approved'
+        return obj.kyc_status == 'verified'
 
 
 class ImmigrationOfficerSerializer(serializers.ModelSerializer):

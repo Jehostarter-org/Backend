@@ -37,6 +37,7 @@ from .serializers import (
 )
 from notifications.models import Notification
 from notifications.service import notify, notify_many
+from verification.permissions import IsKycReviewer
 from memberships.access import country_filter, require_country_access
 from . import chaperone_pricing
 from .chaperone_pricing import ChaperonePricingError
@@ -1132,6 +1133,19 @@ class ServiceProviderProfileDetailView(generics.RetrieveUpdateDestroyAPIView):
     def get_queryset(self):
         return ServiceProviderProfile.objects.filter(user=self.request.user)
 
+    def perform_update(self, serializer):
+        # Changing name, ID number or licence photo means the identity must be checked again.
+        from verification.rules import PROVIDER_IDENTITY_FIELDS
+        from verification.services import back_to_review
+        before = serializer.instance
+        changed = any(
+            f in serializer.validated_data and serializer.validated_data[f] != getattr(before, f)
+            for f in PROVIDER_IDENTITY_FIELDS
+        ) or 'driver_license_image' in serializer.validated_data
+        profile = serializer.save()
+        if changed:
+            back_to_review('provider', profile, actor=self.request.user)
+
 
 class MigrationSpecialistApplyView(generics.CreateAPIView):
     serializer_class = MigrationSpecialistApplicationSerializer
@@ -1703,7 +1717,7 @@ def _provider_documents(profile, request):
 class AdminProviderPendingApprovalsView(generics.ListAPIView):
     """Admin: List all pending provider profiles — GET /api/services/admin/providers/pending/"""
     serializer_class = ServiceProviderProfileSerializer
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def get_queryset(self):
         return ServiceProviderProfile.objects.filter(
@@ -1715,7 +1729,7 @@ class AdminProviderPendingApprovalsView(generics.ListAPIView):
 class AdminProviderAllApprovalsView(generics.ListAPIView):
     """Admin: List all provider profiles with optional status filter — GET /api/services/admin/providers/approvals/"""
     serializer_class = ServiceProviderProfileSerializer
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['first_name', 'last_name', 'user__email', 'user__username', 'city']
     ordering_fields = ['registered_at', 'first_name', 'last_name', 'city']
@@ -1735,7 +1749,7 @@ class AdminProviderAllApprovalsView(generics.ListAPIView):
 class AdminProviderApprovalDetailView(generics.RetrieveAPIView):
     """Admin: Detailed provider profile — GET /api/services/admin/providers/<id>/approval-detail/"""
     serializer_class = ServiceProviderProfileSerializer
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
     lookup_field = 'id'
     lookup_url_kwarg = 'pk'
 
@@ -1750,66 +1764,38 @@ class AdminProviderApprovalDetailView(generics.RetrieveAPIView):
         return Response(data)
 
 
-def _provider_home(profile):
-    if profile.service_type == 'chaperone':
-        return '/dashboard/chaperone/my-jobs'
-    if profile.service_type == 'airport_pickup':
-        return '/dashboard/airport-pickup/drivers-airport-pickup/drivers-pickup/available-jobs'
-    return '/dashboard'
-
-
 class AdminProcessProviderApprovalView(APIView):
-    """Admin: Approve / reject a provider profile — POST /api/services/admin/providers/<pk>/process-approval/"""
-    permission_classes = [permissions.IsAdminUser]
+    """Reviewer: approve / reject a provider — POST /api/services/admin/providers/<pk>/process-approval/
+
+    Goes through identity verification: approval needs the required KYC documents.
+    """
+    permission_classes = [IsKycReviewer]
 
     def post(self, request, pk):
+        from verification import services as kyc
         profile = get_object_or_404(ServiceProviderProfile, pk=pk)
-
         action = request.data.get('action')
         notes = request.data.get('notes', '')
-
-        if action == 'approve':
-            profile.approval_status = 'approved'
-            profile.is_active = True
-            profile.reviewed_by = request.user
-            profile.reviewed_at = timezone.now()
-            profile.rejection_reason = ''
-            profile.save(update_fields=['approval_status', 'is_active', 'reviewed_by', 'reviewed_at', 'rejection_reason'])
-            notify(
-                profile.user, 'provider_approval',
-                f'{profile.get_service_type_display()} Application Approved',
-                f'You are now an approved {profile.get_service_type_display().lower()} provider and can accept jobs.',
-                link=_provider_home(profile), data={'status': 'approved', 'service_type': profile.service_type},
-            )
-            return Response({
-                'message': f'{profile.get_service_type_display()} profile for {profile.full_name} approved.',
-                'status': 'approved',
-            })
-
-        elif action == 'reject':
-            if not notes:
-                return Response(
-                    {'detail': 'Rejection reason is required.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            profile.approval_status = 'rejected'
-            profile.is_active = False
-            profile.reviewed_by = request.user
-            profile.reviewed_at = timezone.now()
-            profile.rejection_reason = notes
-            profile.save(update_fields=['approval_status', 'is_active', 'reviewed_by', 'reviewed_at', 'rejection_reason'])
-            notify(
-                profile.user, 'provider_approval',
-                f'{profile.get_service_type_display()} Application Not Approved',
-                f'Your application was not approved. Reason: {notes}',
-                link=_provider_home(profile), data={'status': 'rejected', 'service_type': profile.service_type},
-            )
-            return Response({
-                'message': f'{profile.get_service_type_display()} profile for {profile.full_name} rejected.',
-                'status': 'rejected',
-                'reason': notes,
-            })
-
+        if profile.user_id == request.user.id:
+            return Response({'detail': "You can't review your own application."}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            if action == 'approve':
+                kyc.approve('provider', profile, request.user)
+                return Response({
+                    'message': f'{profile.get_service_type_display()} profile for {profile.full_name} approved.',
+                    'status': 'approved',
+                })
+            if action == 'reject':
+                if not notes:
+                    return Response({'detail': 'Rejection reason is required.'}, status=status.HTTP_400_BAD_REQUEST)
+                kyc.reject('provider', profile, request.user, notes)
+                return Response({
+                    'message': f'{profile.get_service_type_display()} profile for {profile.full_name} rejected.',
+                    'status': 'rejected',
+                    'reason': notes,
+                })
+        except kyc.KycError as exc:
+            return Response({'detail': exc.detail, 'code': exc.code, **exc.extra}, status=status.HTTP_400_BAD_REQUEST)
         return Response(
             {'detail': 'Invalid action. Use "approve" or "reject".'},
             status=status.HTTP_400_BAD_REQUEST,
@@ -1818,7 +1804,7 @@ class AdminProcessProviderApprovalView(APIView):
 
 class AdminProviderStatsView(APIView):
     """Admin: Approval statistics — GET /api/services/admin/providers/stats/"""
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [IsKycReviewer]
 
     def get(self, request):
         return Response({

@@ -445,6 +445,22 @@ class ServiceProviderProfile(models.Model):
     home_base_latitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
     home_base_longitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
 
+    offers_transport = models.BooleanField(default=False, help_text="Drives the customer (the per-km charge applies)")
+    # ── Identity verification (KYC), see verification/ ──────────────────────
+    # unverified → pending (submitted) → verified / rejected. Only a reviewer
+    # sets verified or rejected. kyc_deadline is the grace period given to
+    # accounts that were live before KYC existed.
+    kyc_status = models.CharField(max_length=10, default='unverified', choices=[
+        ('unverified', 'Not verified'), ('pending', 'Waiting for review'),
+        ('verified', 'Verified'), ('rejected', 'Rejected')])
+    kyc_reason = models.TextField(blank=True)
+    kyc_submitted_at = models.DateTimeField(null=True, blank=True)
+    kyc_reviewed_at = models.DateTimeField(null=True, blank=True)
+    kyc_reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                        null=True, blank=True, related_name='+')
+    kyc_deadline = models.DateTimeField(null=True, blank=True)
+    kyc_reminded = models.BooleanField(default=False)
+
     class Meta:
         db_table = 'service_provider_profiles'
         unique_together = ('user', 'service_type')
