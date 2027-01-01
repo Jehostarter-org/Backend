@@ -20,8 +20,10 @@ from .throttles import (
     SignUpRateThrottle,
     LoginRateThrottle,
     ForgotPasswordRateThrottle,
+    ForgotPasswordEmailThrottle,
     ResendVerificationRateThrottle,
 )
+from .email_alerts import alert_email_failure
 
 from .serializers import (
     RegisterSerializer,
@@ -59,11 +61,11 @@ class RegisterView(generics.CreateAPIView):
         try:
             send_verification_email(user)
         except Exception as exc:
+            alert_email_failure('sign-up verification', exc)
             return Response(
                 {
                     'detail': 'Account created but we could not send the verification email. '
-                              'Use resend on the verify page or check email settings.',
-                    'email_error': str(exc),
+                              'Use resend on the verify page or try again later.',
                     'id': user.id,
                     'email': user.email,
                 },
@@ -99,8 +101,9 @@ class ResendVerificationEmailView(APIView):
         try:
             send_verification_email(user)
         except Exception as exc:
+            alert_email_failure('verification', exc)
             return Response(
-                {'detail': f'Could not send email: {exc}'},
+                {'detail': "We couldn't send the email right now. Please try again later."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         return Response({'detail': 'Verification code sent. Check your inbox.'})
@@ -438,7 +441,7 @@ class ForgotPasswordView(APIView):
     """
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
-    throttle_classes = [ForgotPasswordRateThrottle]
+    throttle_classes = [ForgotPasswordRateThrottle, ForgotPasswordEmailThrottle]
 
     def post(self, request):
         serializer = ForgotPasswordSerializer(data=request.data)
@@ -457,11 +460,8 @@ class ForgotPasswordView(APIView):
             try:
                 send_password_reset_email(user)
             except Exception as exc:
-                import logging
-                logging.getLogger(__name__).error(
-                    'Failed to send password reset email to %s: %s', email, exc,
-                )
-                # Still return 200 — we don't want to leak info.
+                # Staff are alerted; the user still gets the same reply so we don't leak info.
+                alert_email_failure('password reset', exc)
 
         return Response(
             {
