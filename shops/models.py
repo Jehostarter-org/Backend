@@ -62,6 +62,21 @@ class Shop(models.Model):
     hold_reason = models.CharField(max_length=255, blank=True)
     held_at = models.DateTimeField(null=True, blank=True)
 
+    # ── Identity verification (KYC), see verification/ ──────────────────────
+    # unverified → pending (submitted) → verified / rejected. Only a reviewer
+    # sets verified or rejected. kyc_deadline is the grace period given to
+    # accounts that were live before KYC existed.
+    kyc_status = models.CharField(max_length=10, default='unverified', choices=[
+        ('unverified', 'Not verified'), ('pending', 'Waiting for review'),
+        ('verified', 'Verified'), ('rejected', 'Rejected')])
+    kyc_reason = models.TextField(blank=True)
+    kyc_submitted_at = models.DateTimeField(null=True, blank=True)
+    kyc_reviewed_at = models.DateTimeField(null=True, blank=True)
+    kyc_reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                        null=True, blank=True, related_name='+')
+    kyc_deadline = models.DateTimeField(null=True, blank=True)
+    kyc_reminded = models.BooleanField(default=False)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -278,9 +293,11 @@ class ShopApprovalRequest(models.Model):
         self.reviewed_by = admin_user
         self.admin_notes = notes
         self.save()
-        # Activate the shop
-        self.shop.is_active = True
-        self.shop.save()
+        # The shop goes live once the owner's identity is also verified.
+        from verification.services import shop_can_go_live
+        if shop_can_go_live(self.shop):
+            self.shop.is_active = True
+            self.shop.save()
 
     def reject(self, admin_user, reason):
         self.status      = 'rejected'
@@ -305,6 +322,9 @@ class Order(models.Model):
         ('installment', 'Installment Payment'),
     ]
     STATUS = [
+        ('proposed', 'Waiting for the seller'),
+        ('declined', 'Declined by the seller'),
+        ('expired', 'Expired: the seller did not answer'),
         ('pending', 'Pending Approval'),
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
@@ -337,6 +357,9 @@ class Order(models.Model):
 
     # Collection and cancellation
     collected_at = models.DateTimeField(null=True, blank=True)
+    # Instalment proposal: the seller has until proposal_expires_at to accept or decline.
+    proposal_expires_at = models.DateTimeField(null=True, blank=True)
+    seller_responded_at = models.DateTimeField(null=True, blank=True)
     CANCELLED_BY = [('buyer', 'Buyer'), ('seller', 'Seller'), ('missed_payment', 'Missed payment'), ('admin', 'Admin')]
     cancelled_by = models.CharField(max_length=20, choices=CANCELLED_BY, blank=True)
     cancel_reason = models.TextField(blank=True)

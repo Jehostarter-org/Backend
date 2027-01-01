@@ -8,6 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from memberships.models import EligibilityCheck
 from shops import instalments as ins
 from shops.models import InstallmentSchedule, MarketplaceSettings, Order, Shop, ShopListing
 from shops.views import _charge_installment
@@ -77,8 +78,12 @@ class Base(TestCase):
         self.other = User.objects.create_user(username='other', password='x', current_country='AU')
         self.admin = User.objects.create_user(username='admin', password='x', current_country='AU', is_staff=True)
         self.shop = Shop.objects.create(owner=self.seller, name='Shop', country_code='AU',
-                                        stripe_account_id='acct_1', stripe_onboarding_completed=True)
+                                        stripe_account_id='acct_1', stripe_onboarding_completed=True,
+                                        is_active=True, kyc_status='verified')
         self.listing = ShopListing.objects.create(shop=self.shop, title='Sofa', price=D('300.00'))
+        # Buyers a reviewer has approved (needed to propose and to be approved)
+        for u in (self.buyer, self.other):
+            EligibilityCheck.objects.create(user=u, pathway='a', status='approved')
         self.client = APIClient()
 
     def as_user(self, user):
@@ -86,12 +91,23 @@ class Base(TestCase):
         return self.client
 
     def create_order(self, plan='monthly'):
-        res = self.as_user(self.buyer).post('/api/shops/orders/', {'listing_id': self.listing.id, 'plan': plan}, format='json')
+        """Buyer proposes and saves a card, then the seller accepts."""
+        order = self.propose(plan)
+        res = self.as_user(self.seller).post(f'/api/shops/orders/{order.id}/respond/', {'action': 'accept'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, 'pending')
+        return order
+
+    def propose(self, plan='monthly', buyer=None):
+        buyer = buyer or self.buyer
+        res = self.as_user(buyer).post('/api/shops/orders/', {'listing_id': self.listing.id, 'plan': plan}, format='json')
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(pk=res.data['order']['id'])
-        order.stripe_payment_method_id = 'pm_1'
-        order.stripe_customer_id = 'cus_1'
-        order.save()
+        self.assertEqual(order.status, 'proposed')
+        res = self.as_user(buyer).post(f'/api/shops/orders/{order.id}/payment-method/', {'payment_method_id': 'pm_1'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        order.refresh_from_db()
         return order
 
     def approve(self, order):
@@ -138,6 +154,7 @@ class PlanTests(Base):
 
     def test_order_response_hides_stripe_ids(self):
         res = self.as_user(self.buyer).post('/api/shops/orders/', {'listing_id': self.listing.id, 'plan': 'monthly'}, format='json')
+        self.assertEqual(res.status_code, 201, res.data)
         for key in ('stripe_customer_id', 'stripe_payment_method_id', 'transfer_group'):
             self.assertNotIn(key, res.data['order'])
         self.assertNotIn('payment_id', res.data['order']['installments'][0])

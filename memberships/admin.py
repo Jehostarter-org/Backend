@@ -532,7 +532,6 @@ class EligibilityCheckAdmin(admin.ModelAdmin):
             'pending': '#95a5a6',
             'processing': '#f39c12',
             'approved': '#27ae60',
-            'conditionally_approved': '#2980b9',
             'rejected': '#e74c3c',
         }
         color = colors.get(obj.status, '#95a5a6')

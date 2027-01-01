@@ -314,9 +314,12 @@ class TestScenarioB_ShopInstallments:
              patch("shops.instalments.plan_terms", return_value=(4, 7, Decimal("2.00"))), \
              patch("shops.instalments.build_schedule"), \
              patch("shops.instalments.listing_is_reserved", return_value=False), \
+             patch("shops.instalments.buyer_can_propose", return_value=True), \
+             patch("shops.views.Order.objects.filter") as mock_existing, \
              patch("utils.payment_client.payment_client.create_setup_intent") as mock_setup_intent, \
              patch("shops.views.OrderSerializer") as mock_serializer_cls:
 
+            mock_existing.return_value.exists.return_value = False  # no earlier proposal for this item
             mock_setup_intent.return_value = {
                 "id": "seti_order_501",
                 "client_secret": "seti_secret_501",
@@ -349,7 +352,7 @@ class TestScenarioB_ShopInstallments:
     def test_attach_payment_method_to_order(self):
         factory = APIRequestFactory()
         buyer_user = MagicMock(is_authenticated=True, email="buyer@shop.com")
-        order_mock = MagicMock(id=501, buyer=buyer_user, status="pending", stripe_payment_method_id="", stripe_customer_id="")
+        order_mock = MagicMock(id=501, buyer=buyer_user, status="proposed", stripe_payment_method_id="", stripe_customer_id="")
 
         with patch("shops.views.transaction.atomic"), \
              patch("shops.views.get_object_or_404", return_value=order_mock):
@@ -392,11 +395,13 @@ class TestScenarioB_ShopInstallments:
              patch("shops.instalments.reschedule_from_now"), \
              patch("shops.instalments.after_instalment_paid"), \
              patch("shops.instalments.listing_is_reserved", return_value=False), \
+             patch("memberships.models.EligibilityCheck.objects.filter") as mock_eligible, \
              patch("utils.payment_client.payment_client.create_payment") as mock_pay, \
              patch("utils.payment_client.payment_client.create_hold") as mock_hold, \
              patch("utils.payment_client.payment_client.capture_payment") as mock_cap, \
              patch("utils.payment_client.payment_client.transfer_funds") as mock_transfer:
 
+            mock_eligible.return_value.exists.return_value = True  # buyer approved by a reviewer
             # Charging installment #1 off-session
             mock_pay.return_value = {
                 "id": "pay_inst_1",

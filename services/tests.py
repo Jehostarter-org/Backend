@@ -5,7 +5,19 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase, APIClient
 
+from django.core.files.uploadedfile import SimpleUploadedFile
+
 from services.models import ServiceProviderProfile
+from verification.models import KycDocument
+from verification.rules import required_documents
+
+
+def with_kyc_documents(profile):
+    """Upload every document KYC needs for this profile (tests only)."""
+    for kind in required_documents('provider', profile):
+        KycDocument.objects.create(user=profile.user, subject='provider', provider_profile=profile, kind=kind,
+                                   file=SimpleUploadedFile(f'{kind}.jpg', b'x', content_type='image/jpeg'))
+    return profile
 
 User = get_user_model()
 
@@ -29,7 +41,7 @@ class AdminProviderApprovalFlowTests(APITestCase):
 
     def _driver(self, username='driver1', **kwargs):
         user = User.objects.create_user(username=username, password='pass')
-        return ServiceProviderProfile.objects.create(
+        return with_kyc_documents(ServiceProviderProfile.objects.create(
             user=user,
             service_type='airport_pickup',
             country_code='NG',
@@ -37,11 +49,11 @@ class AdminProviderApprovalFlowTests(APITestCase):
             is_active=False,
             approval_status='pending',
             **kwargs,
-        )
+        ))
 
     def _chaperone(self, username='chaperone1', **kwargs):
         user = User.objects.create_user(username=username, password='pass')
-        return ServiceProviderProfile.objects.create(
+        return with_kyc_documents(ServiceProviderProfile.objects.create(
             user=user,
             service_type='chaperone',
             country_code='NG',
@@ -49,7 +61,7 @@ class AdminProviderApprovalFlowTests(APITestCase):
             is_active=False,
             approval_status='pending',
             **kwargs,
-        )
+        ))
 
     # ── Access control ──────────────────────────────────────────────────────
     def test_non_admin_cannot_process_approval(self):
