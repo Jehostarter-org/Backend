@@ -3,7 +3,7 @@ from django.urls import path, re_path, include
 from django.conf import settings
 from django.conf.urls.static import static
 from django.views.decorators.csrf import csrf_exempt
-from django.views.static import serve
+from utils.media import serve_media
 
 import custom_admin  # noqa: F401 — superuser-friendly admin + site branding
 from strawberry.django.views import AsyncGraphQLView
@@ -93,7 +93,8 @@ urlpatterns = [
 # headers, not built for high traffic). This unblocks things now; longer term,
 # have Traefik serve /media/ directly from the host volume path instead.
 urlpatterns += [
-    re_path(r'^media/(?P<path>.*)$', serve, {'document_root': settings.MEDIA_ROOT}),
+    # Private uploads need a signed, expiring link (see utils/media.py).
+    re_path(r'^media/(?P<path>.*)$', serve_media),
 ]
 
 # Static files only need Django's help in local dev (DEBUG=True) —
