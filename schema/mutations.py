@@ -191,7 +191,7 @@ class Mutation:
             comment_count=post.comment_count + 1
         )
 
-        if post.author != user:
+        if post.author is not None and post.author != user:
             notif = Notification.objects.create(
                 recipient=post.author,
                 actor=user,
@@ -231,7 +231,7 @@ class Mutation:
         if created:
             Post.objects.filter(id=post.id).update(like_count=post.like_count + 1)
 
-            if post.author != user:
+            if post.author is not None and post.author != user:
                 notif = Notification.objects.create(
                     recipient=post.author,
                     actor=user,

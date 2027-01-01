@@ -2,6 +2,7 @@ from django.utils import timezone
 from ulid import ULID
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from django.db.models.functions import Lower
 from django.conf import settings
 from django.contrib.gis.db import models as gis_models
 
@@ -98,6 +99,16 @@ class User(AbstractUser):
     class Meta:
         db_table = 'users'
         ordering = ['-created_at']
+        constraints = [
+            # One account per email, ignoring capital letters. Blank emails
+            # (not used by sign-up, but allowed by Django) are left out.
+            models.UniqueConstraint(
+                Lower('email'),
+                condition=~models.Q(email=''),
+                name='users_email_unique_ci',
+                violation_error_message='An account with this email already exists.',
+            ),
+        ]
 
 
 class EmailVerificationCode(models.Model):

@@ -1,3 +1,4 @@
+import logging
 from rest_framework import generics, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -5,6 +6,7 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError, models, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from google.oauth2 import id_token
@@ -35,6 +37,7 @@ from .serializers import (
 from .email_verification import send_verification_email, verify_code
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 class IsStaffUser(permissions.BasePermission):
@@ -271,6 +274,21 @@ class PublicProfileView(generics.RetrieveAPIView):
     lookup_field       = 'username'
 
 
+
+def _pick_account_for_email(email):
+    """The account a sign-in with this email should use, or None.
+
+    Prefers an active account, then the one used most recently. Nothing is
+    deleted: if older data holds two accounts for one email, the other stays.
+    """
+    matches = list(
+        User.objects.filter(email__iexact=email)
+        .order_by('-is_active', models.F('last_login').desc(nulls_last=True), '-created_at')
+    )
+    if len(matches) > 1:
+        logger.warning('Google sign-in: %d accounts share one email; using %s', len(matches), matches[0].pk)
+    return matches[0] if matches else None
+
 class GoogleAuthView(APIView):
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
@@ -318,17 +336,14 @@ class GoogleAuthView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Safe lookup — handles duplicate accounts from earlier testing
-        try:
-            user = User.objects.get(email=email)
-            created = False
-        except User.MultipleObjectsReturned:
-            # Keep the most recently created account, delete the rest
-            users = User.objects.filter(email=email).order_by('-created_at')
-            user = users.first()
-            users.exclude(id=user.id).delete()
-            created = False
-        except User.DoesNotExist:
+        email = email.strip().lower()
+
+        # Emails are unique (ignoring case), but older data may still hold a
+        # duplicate pair. Never delete accounts here: use the best match and
+        # leave any other account for an admin to sort out.
+        user = _pick_account_for_email(email)
+        created = False
+        if user is None:
             # Generate a unique username if the email prefix is already taken
             base_username = email.split('@')[0]
             username = base_username
@@ -337,14 +352,21 @@ class GoogleAuthView(APIView):
                 username = f'{base_username}{counter}'
                 counter += 1
 
-            user = User.objects.create(
-                email=email,
-                username=username,
-                first_name=first_name,
-                last_name=last_name,
-                is_verified=True,
-            )
-            created = True
+            try:
+                with transaction.atomic():
+                    user = User.objects.create(
+                        email=email,
+                        username=username,
+                        first_name=first_name,
+                        last_name=last_name,
+                        is_verified=True,
+                    )
+                created = True
+            except IntegrityError:
+                # Another request created this account a moment ago.
+                user = _pick_account_for_email(email)
+                if user is None:
+                    raise
 
         # Update name if missing
         if not created:

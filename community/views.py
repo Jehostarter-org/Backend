@@ -181,9 +181,18 @@ class CommunityDetailView(generics.RetrieveUpdateDestroyAPIView):
         broadcast_to_community(str(serializer.instance.pk), 'community_updated', {'community': data})
         broadcast_global_event('community_updated', {'community': data})
 
+    def get_queryset(self):
+        # A deleted (switched-off) group is hidden, like one that never existed.
+        return Community.objects.filter(is_active=True)
+
     def perform_destroy(self, instance):
+        # Switch the group off instead of erasing it, so its messages and posts
+        # survive and an admin can restore it (Django admin: "Activate").
         community_id = str(instance.pk)
-        super().perform_destroy(instance)
+        instance.is_active = False
+        instance.deleted_at = timezone.now()
+        instance.deleted_by = self.request.user
+        instance.save(update_fields=['is_active', 'deleted_at', 'deleted_by', 'updated_at'])
         broadcast_to_community(community_id, 'community_deleted', {'community_id': community_id})
         broadcast_global_event('community_deleted', {'community_id': community_id})
 
@@ -448,6 +457,7 @@ class CommunityMessageHistoryView(generics.ListCreateAPIView):
     def _assert_member(self, community_id):
         is_member = CommunityMember.objects.filter(
             community_id=community_id,
+            community__is_active=True,
             user=self.request.user,
             is_banned=False,
             status='approved',
@@ -456,15 +466,28 @@ class CommunityMessageHistoryView(generics.ListCreateAPIView):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied('You must be an approved member to access messages.')
 
+    PAGE_SIZE = 50
+
     def get_queryset(self):
+        # Newest PAGE_SIZE messages, or with ?before=<message id> the
+        # PAGE_SIZE messages just before that one ("Load older messages").
         community_id = self.kwargs['pk']
         self._assert_member(community_id)
-        return (
+        qs = (
             Message.objects
             .filter(community_id=community_id, is_deleted=False)
             .select_related('sender', 'reply_to__sender')
-            .order_by('-created_at')[:50]
         )
+        before_id = (self.request.query_params.get('before') or '').strip()
+        if before_id:
+            anchor = (
+                Message.objects.filter(pk=before_id, community_id=community_id)
+                .values_list('created_at', flat=True).first()
+            )
+            if anchor is None:
+                return qs.none()
+            qs = qs.filter(Q(created_at__lt=anchor) | Q(created_at=anchor, pk__lt=before_id))
+        return qs.order_by('-created_at', '-pk')[:self.PAGE_SIZE]
 
     def list(self, request, *args, **kwargs):
         qs = self.get_queryset()
@@ -539,7 +562,9 @@ class DeleteMessageView(APIView):
             )
 
         message.is_deleted = True
-        message.save(update_fields=['is_deleted'])
+        message.deleted_at = timezone.now()
+        message.deleted_by = request.user
+        message.save(update_fields=['is_deleted', 'deleted_at', 'deleted_by'])
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 class ToggleReactionView(APIView):

@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
@@ -7,6 +8,19 @@ User = get_user_model()
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
+
+
+def _save_new_account(user):
+    """Save a new account; a second sign-up with the same email (for example a
+    double-clicked button) is refused by the database and reported as such."""
+    try:
+        with transaction.atomic():
+            user.save()
+    except IntegrityError:
+        if User.objects.filter(email__iexact=user.email).exists():
+            raise serializers.ValidationError({'email': 'An account with this email already exists.'})
+        raise
+
 
 class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
     """
@@ -133,7 +147,7 @@ class RegisterSerializer(serializers.ModelSerializer):
         user = User(**validated_data)
         user.set_password(password)
         user.is_verified = False
-        user.save()
+        _save_new_account(user)
         return user
 
 
@@ -235,7 +249,7 @@ class AdminRegisterSerializer(serializers.ModelSerializer):
         user.set_password(password)
         user.is_staff = True
         user.is_superuser = bootstrap
-        user.save()
+        _save_new_account(user)
         return user
 
 
