@@ -12,6 +12,7 @@ import logging
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 
+from . import types as notification_types
 from .models import Notification
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ def payload_for(notif: Notification) -> dict:
     return {
         'notification_id': str(notif.id),
         'type': notif.notification_type,
+        'category': notif.category,
         'title': notif.title,
         'message': notif.message,
         'link': notif.link,
@@ -45,6 +47,8 @@ def push(notif: Notification) -> None:
 
 def notify(recipient, notification_type, title, message, link='', actor=None, data=None):
     """Create one notification and push it live. Returns it, or None if saving failed."""
+    if notification_type not in notification_types.ALL:
+        logger.warning('Unknown notification type %r; add it to notifications/types.py', notification_type)
     try:
         notif = Notification.objects.create(
             recipient=recipient, actor=actor, notification_type=notification_type,

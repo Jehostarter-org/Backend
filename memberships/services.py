@@ -13,6 +13,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
+from notifications.service import notify
 from .models import MembershipPlan, UserMembership
 
 logger = logging.getLogger(__name__)
@@ -133,6 +134,12 @@ def activate_membership(user, plan_name, payment_reference, *, amount=None, curr
             currency_paid=currency or (plan.currency if plan else "USD"),
             renewed_from=current if renewing else None,
         )
+    notify(
+        user, 'membership_activated',
+        'Gold Membership Renewed' if renewing else f'{plan_name.title()} Membership Activated',
+        f"Your {plan_name.title()} membership is active until {membership.expires_at:%d %B %Y}.",
+        link='/dashboard/upgrade', data={'membership_id': str(membership.id)},
+    )
     logger.info(
         "Activated %s membership %s for user %s until %s%s",
         plan_name, membership.id, user.pk, membership.expires_at,
@@ -170,5 +177,5 @@ def deactivate_refunded(payment_reference):
 
 def expire_memberships(now=None):
     """Switch off memberships past their expiry date. Returns how many were switched off."""
-    now = now or timezone.now()
-    return UserMembership.objects.filter(is_active=True, expires_at__lte=now).update(is_active=False)
+    from notifications.scheduled import expire_memberships_and_notify
+    return expire_memberships_and_notify(now)
