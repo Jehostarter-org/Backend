@@ -126,11 +126,11 @@ class PlanTests(Base):
         self.assertEqual(res.status_code, 400)
         self.assertEqual(res.data['code'], 'contact_seller')
 
-    def test_monthly_plan_three_payments_five_percent(self):
+    def test_monthly_plan_three_payments_three_and_a_half_percent(self):
         order = self.create_order('monthly')
-        self.assertEqual((order.plan, order.fee_percent), ('monthly', D('5.00')))
+        self.assertEqual((order.plan, order.fee_percent), ('monthly', D('3.50')))
         rows = list(order.installments.values_list('amount', 'platform_fee_amount', 'seller_amount'))
-        self.assertEqual(rows, [(D('100.00'), D('5.00'), D('95.00'))] * 3)
+        self.assertEqual(rows, [(D('100.00'), D('3.50'), D('96.50'))] * 3)
 
     def test_weekly_plan_four_payments_two_percent(self):
         order = self.create_order('weekly')
@@ -160,12 +160,35 @@ class PlanTests(Base):
         self.assertNotIn('payment_id', res.data['order']['installments'][0])
 
 
+class CheckoutRetryTests(Base):
+    """A card step that fails must not leave the buyer stuck with "already have a proposal"."""
+
+    def start(self, plan='weekly'):
+        return self.as_user(self.buyer).post('/api/shops/orders/', {'listing_id': self.listing.id, 'plan': plan}, format='json')
+
+    def test_retry_after_card_step_failed_starts_again(self):
+        first = self.start()
+        self.assertEqual(first.status_code, 201, first.data)
+        # The card was never attached; the buyer tries again (here with another plan).
+        second = self.start('monthly')
+        self.assertEqual(second.status_code, 201, second.data)
+        self.assertFalse(Order.objects.filter(pk=first.data['order']['id']).exists())
+        order = Order.objects.get(pk=second.data['order']['id'])
+        self.assertEqual((order.plan, order.installments.count()), ('monthly', 3))
+
+    def test_complete_proposal_still_blocks_a_second_one(self):
+        self.propose('weekly')
+        res = self.start()
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.data['code'], 'duplicate')
+
+
 class FlowTests(Base):
     def test_approval_charges_first_instalment_and_reserves_item(self):
         order = self.approve(self.create_order('monthly'))
         first = order.installments.get(installment_number=1)
         self.assertEqual((first.status, first.transfer_id), ('paid', 'tr_1'))
-        self.assertEqual(self.fake.transfers[0]['amount'], D('95.00'))
+        self.assertEqual(self.fake.transfers[0]['amount'], D('96.50'))
         self.listing.refresh_from_db()
         self.assertFalse(self.listing.is_available)
         # Nobody else can start a plan on the same item
@@ -213,7 +236,7 @@ class FlowTests(Base):
         order.refresh_from_db()
         self.assertEqual((order.status, order.cancelled_by), ('refunded', 'missed_payment'))
         self.assertEqual((order.cancellation_fee, order.refund_amount), (D('10.00'), D('90.00')))
-        self.assertEqual(self.fake.reversals[0]['amount'], D('95.00'))
+        self.assertEqual(self.fake.reversals[0]['amount'], D('96.50'))
         self.assertEqual(self.fake.refunds[0]['amount'], D('90.00'))
         self.listing.refresh_from_db()
         self.assertTrue(self.listing.is_available)
@@ -238,7 +261,7 @@ class CancelTests(Base):
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         self.assertEqual((order.status, order.cancelled_by), ('refunded', 'buyer'))
-        self.assertEqual(sorted(r['amount'] for r in self.fake.reversals), [D('95.00'), D('95.00')])
+        self.assertEqual(sorted(r['amount'] for r in self.fake.reversals), [D('96.50'), D('96.50')])
         # Fee taken from the latest payment first: 80 + 100
         self.assertEqual(sorted(r['amount'] for r in self.fake.refunds), [D('80.00'), D('100.00')])
         # The third instalment will never be charged
@@ -287,7 +310,7 @@ class SellerOwesTests(Base):
 
     def test_buyer_waits_while_seller_is_short(self):
         self.assertEqual(self.order.status, 'refund_pending')
-        self.assertEqual(self.order.seller_owed_amount, D('95.00'))
+        self.assertEqual(self.order.seller_owed_amount, D('96.50'))
         self.assertEqual(self.fake.refunds, [])
 
     def test_shop_goes_on_hold_after_seven_days_and_is_hidden(self):

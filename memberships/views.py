@@ -2,6 +2,7 @@ import json
 import logging
 from datetime import timedelta
 
+from django.conf import settings
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, permissions, status
@@ -251,6 +252,25 @@ DOCUMENT_FIELD_MAP = {
 }
 
 
+# Full names the eligibility form may send instead of the 2-letter code.
+COUNTRY_NAMES = {
+    'NIGERIA': 'NG', 'GHANA': 'GH', 'CAMEROON': 'CM', 'KENYA': 'KE', 'SOUTH AFRICA': 'ZA',
+    'ZIMBABWE': 'ZW', 'UGANDA': 'UG', 'INDIA': 'IN', 'NEPAL': 'NP', 'CHINA': 'CN',
+    'UNITED KINGDOM': 'GB', 'UK': 'GB', 'GREAT BRITAIN': 'GB', 'FRANCE': 'FR', 'SPAIN': 'ES',
+    'PORTUGAL': 'PT', 'CYPRUS': 'CY', 'UNITED STATES': 'US', 'USA': 'US',
+    'UNITED STATES OF AMERICA': 'US', 'CANADA': 'CA', 'AUSTRALIA': 'AU',
+}
+
+
+def country_code(value):
+    """Return the supported 2-letter code for a code or country name, '' for blank, None if unknown."""
+    value = (value or '').strip().upper()
+    if not value:
+        return ''
+    code = value if len(value) == 2 else COUNTRY_NAMES.get(value)
+    return code if code in settings.SUPPORTED_COUNTRIES else None
+
+
 class BaseEligibilityCheckView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
@@ -269,6 +289,14 @@ class BaseEligibilityCheckView(APIView):
         data = request.POST.dict()
         files = request.FILES
 
+        destination = country_code(data.get('destination_country'))
+        if destination is None:
+            return Response(
+                {'destination_country': ['Choose a supported destination country.'],
+                 'detail': 'Choose a supported destination country.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         pathway = self.pathway
         metadata = {}
 
@@ -283,7 +311,7 @@ class BaseEligibilityCheckView(APIView):
             passport_expiry=data.get('passport_expiry') or None,
             phone=data.get('phone', ''),
             email=data.get('email', ''),
-            destination_country=data.get('destination_country', ''),
+            destination_country=destination,
             destination_city=data.get('destination_city', ''),
             migration_doc_type=data.get('migration_type', ''),
             metadata=metadata,

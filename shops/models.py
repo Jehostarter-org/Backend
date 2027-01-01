@@ -424,7 +424,7 @@ class MarketplaceSettings(models.Model):
     """Instalment fees and refund rules, editable in Django admin. Only one row is used."""
     weekly_fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=2,
                                              help_text="Fee on each weekly instalment, taken from the seller's share")
-    monthly_fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=5,
+    monthly_fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=3.5,
                                               help_text="Fee on each monthly instalment, taken from the seller's share")
     weekly_installments = models.PositiveSmallIntegerField(default=4)
     monthly_installments = models.PositiveSmallIntegerField(default=3)
