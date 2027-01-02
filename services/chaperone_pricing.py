@@ -163,8 +163,9 @@ class FinalCharge:
     km_amount: Decimal
     total: Decimal            # what the customer is charged (capped at the hold)
     capped: bool
-    platform_fee: Decimal
+    platform_fee: Decimal     # estimate before Stripe's card fee; the real split is done at capture
     provider_payout: Decimal
+    commission_percent: Decimal = Decimal("0")
 
 
 def billed_minutes(details, started_at, finished_at) -> int:
@@ -190,6 +191,7 @@ def final_charge(details, finished_at, km_driven) -> FinalCharge:
     return FinalCharge(
         billed_minutes=minutes, hours_amount=hours_amount, km_amount=km_amount,
         total=total, capped=capped, platform_fee=fee, provider_payout=total - fee,
+        commission_percent=Decimal(str(details.commission_percent or 0)),
     )
 
 

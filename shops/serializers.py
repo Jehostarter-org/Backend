@@ -393,7 +393,7 @@ class InstallmentScheduleSerializer(serializers.ModelSerializer):
         model = InstallmentSchedule
         fields = [
             'id', 'installment_number', 'amount', 'platform_fee_amount',
-            'seller_amount', 'due_date', 'status', 'paid_at', 'attempts',
+            'card_fee', 'seller_amount', 'due_date', 'status', 'paid_at', 'attempts',
             'refunded_amount', 'created_at',
         ]
 

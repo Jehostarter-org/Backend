@@ -98,7 +98,7 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'requester', 'provider', 'provider_name', 'requester_name', 'service_type',
             'description', 'country_code', 'city', 'scheduled_at', 'status',
-            'price', 'currency', 'payment_status', 'platform_fee', 'provider_payout',
+            'price', 'currency', 'payment_status', 'platform_fee', 'provider_payout', 'card_fee',
             'notes', 'created_at', 'updated_at',
             'pickup_address', 'pickup_latitude', 'pickup_longitude',
             'arrival_address', 'arrival_latitude', 'arrival_longitude',
@@ -112,7 +112,7 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id', 'requester', 'provider', 'status', 'price', 'currency', 'payment_status',
-            'platform_fee', 'provider_payout',
+            'platform_fee', 'provider_payout', 'card_fee',
             'created_at', 'updated_at',
             'distance_km', 'estimated_duration_min',
             'distance_price_multiplier', 'original_base_price',

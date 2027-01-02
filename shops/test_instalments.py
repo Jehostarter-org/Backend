@@ -39,8 +39,13 @@ class FakePayments:
             raise PaymentClientError("card declined", status_code=402)
         return {'status': 'success'}
 
+    card_fee = None
+
     def capture_payment(self, **kw):
-        return {'status': 'success'}
+        resp = {'status': 'success'}
+        if self.card_fee is not None:
+            resp['provider_fee'] = self.card_fee
+        return resp
 
     def release_hold(self, **kw):
         return {'status': 'success'}
@@ -194,6 +199,15 @@ class FlowTests(Base):
         # Nobody else can start a plan on the same item
         res = self.as_user(self.other).post('/api/shops/orders/', {'listing_id': self.listing.id, 'plan': 'monthly'}, format='json')
         self.assertEqual(res.status_code, 404)
+
+    def test_stripe_card_fee_comes_off_before_the_seller_split(self):
+        # A$100 monthly instalment, Stripe fee A$3.80: 96.20 left, Jehostarter 3.5 % = 3.37
+        self.fake.card_fee = '3.80'
+        order = self.approve(self.create_order('monthly'))
+        first = order.installments.get(installment_number=1)
+        self.assertEqual((first.card_fee, first.platform_fee_amount, first.seller_amount),
+                         (D('3.80'), D('3.37'), D('92.83')))
+        self.assertEqual(self.fake.transfers[0]['amount'], D('92.83'))
 
     def test_full_plan_then_collection(self):
         order = self.approve(self.create_order('monthly'))
