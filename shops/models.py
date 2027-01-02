@@ -431,7 +431,7 @@ class MarketplaceSettings(models.Model):
     weekly_installments = models.PositiveSmallIntegerField(default=4)
     monthly_installments = models.PositiveSmallIntegerField(default=3)
     cancellation_fee_percent = models.DecimalField(
-        max_digits=5, decimal_places=2, default=0,
+        max_digits=5, decimal_places=2, default=5,
         help_text="Kept from the amount paid when the buyer cancels or stops paying")
     missed_payment_retry_days = models.PositiveSmallIntegerField(
         default=3, help_text="Days to keep retrying a failed instalment before the order is cancelled")

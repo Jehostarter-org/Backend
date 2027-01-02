@@ -366,3 +366,33 @@ class SellerOwesTests(Base):
         self.assertTrue(res.data['buyer_refunded'])
         self.assertEqual(self.fake.reversals, [])
         self.assertEqual(self.fake.refunds[0]['amount'], D('100.00'))
+
+
+class SellerPayoutRetryTests(Base):
+    def test_failed_seller_payout_is_sent_by_the_daily_job(self):
+        order = self.approve(self.create_order('weekly'))
+        first = order.installments.get(installment_number=1)
+        self.assertTrue(first.transfer_id)
+        # Simulate the first payout having failed (e.g. seller's account couldn't take transfers).
+        first.transfer_id = ''
+        first.save(update_fields=['transfer_id'])
+        sent_before = len(self.fake.transfers)
+
+        stats = self.run_job(timezone.now())
+
+        self.assertEqual(stats['payouts_sent'], 1)
+        first.refresh_from_db()
+        self.assertTrue(first.transfer_id)
+        retry = self.fake.transfers[sent_before]
+        self.assertEqual(retry['amount'], first.seller_amount)
+        self.assertEqual(retry['source_payment_id'], first.payment_id)
+        # Nothing left to retry on the next run.
+        self.assertEqual(self.run_job(timezone.now())['payouts_sent'], 0)
+
+    def test_no_payout_retry_for_cancelled_orders(self):
+        order = self.approve(self.create_order('weekly'))
+        first = order.installments.get(installment_number=1)
+        first.transfer_id = ''
+        first.save(update_fields=['transfer_id'])
+        Order.objects.filter(pk=order.pk).update(status='refunded')
+        self.assertEqual(self.run_job(timezone.now())['payouts_sent'], 0)
