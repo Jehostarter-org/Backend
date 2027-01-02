@@ -64,6 +64,10 @@ class User(AbstractUser):
 
     # Presence — last heartbeat seen (used for "last seen" fallbacks).
     last_seen = models.DateTimeField(null=True, blank=True)
+    # Set when the user closes their own account; the daily data clean-up
+    # (apply_data_retention) anonymises it 90 days later.
+    closed_at = models.DateTimeField(null=True, blank=True)
+    anonymised_at = models.DateTimeField(null=True, blank=True)
 
     # Terms & conditions acceptance
     accepted_terms    = models.BooleanField(default=False)

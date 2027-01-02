@@ -261,7 +261,8 @@ class DeleteAccountView(APIView):
             )
 
         user.is_active = False
-        user.save(update_fields=['is_active'])
+        user.closed_at = timezone.now()
+        user.save(update_fields=['is_active', 'closed_at'])
 
         return Response(
             {'detail': 'Account deactivated successfully.'},

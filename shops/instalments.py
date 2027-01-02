@@ -384,7 +384,8 @@ def process_instalments(now=None, charge=None):
     Run once a day:
     1. charge instalments that are due (retrying failures),
     2. cancel orders whose failed instalment is past the retry window,
-    3. retry refunds waiting on sellers, and put shops on hold when they're overdue.
+    3. pay sellers whose share of a paid instalment couldn't be sent earlier,
+    4. retry refunds waiting on sellers, and put shops on hold when they're overdue.
     `charge` is the function that charges one instalment (injected to avoid a circular import).
     """
     now = now or timezone.now()
@@ -426,6 +427,8 @@ def process_instalments(now=None, charge=None):
             inst.attempts = attempts
             inst.save(update_fields=['attempts'])
 
+    stats['payouts_sent'] = retry_seller_payouts()
+
     for order_id in list(Order.objects.filter(status='refund_pending').values_list('id', flat=True)):
         with transaction.atomic():
             order = Order.objects.select_for_update().get(pk=order_id)
@@ -444,3 +447,44 @@ def process_instalments(now=None, charge=None):
                         f"Your shop is on hold because {_money(order, order.seller_owed_amount)} for a refund hasn't been repaid. "
                         "Add funds to your Stripe account and your shop will come back online automatically.")
     return stats
+
+
+PAYOUT_ORDER_STATUSES = ('approved', 'in_fulfillment', 'ready_for_collection', 'completed')
+
+
+def retry_seller_payouts():
+    """Send the seller's share for paid instalments whose transfer failed earlier (for example the
+    seller's Stripe account couldn't receive transfers yet). The payment service refuses to send a
+    second transfer for the same payment, so a retry can't pay a seller twice."""
+    from utils.payment_client import payment_client
+
+    sent = 0
+    waiting = (InstallmentSchedule.objects
+               .filter(status='paid', transfer_id='', seller_amount__gt=0,
+                       order__status__in=PAYOUT_ORDER_STATUSES)
+               .exclude(payment_id='')
+               .select_related('order__shop'))
+    for inst in waiting:
+        order = inst.order
+        shop = order.shop
+        if not shop.stripe_account_id:
+            continue
+        try:
+            tr = payment_client.transfer_funds(
+                destination_account=shop.stripe_account_id,
+                amount=inst.seller_amount,
+                currency=order.currency or 'USD',
+                source_payment_id=inst.payment_id,
+                transfer_group=order.transfer_group or f"order_{order.id}",
+                metadata={'order_id': str(order.id), 'installment_id': str(inst.id),
+                          'shop_id': str(shop.id), 'retry': 'true'},
+            )
+        except Exception as exc:  # noqa: BLE001 - try again tomorrow
+            logger.warning("Seller payout still failing for instalment %s: %s", inst.id, exc)
+            continue
+        transfer_id = (tr or {}).get('provider_transfer_id') or (tr or {}).get('id') or ''
+        if isinstance(transfer_id, str) and transfer_id:
+            inst.transfer_id = transfer_id
+            inst.save(update_fields=['transfer_id'])
+            sent += 1
+    return sent

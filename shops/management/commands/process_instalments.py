@@ -12,5 +12,5 @@ class Command(BaseCommand):
         stats = process_instalments(charge=_charge_installment)
         self.stdout.write(self.style.SUCCESS(
             "Instalments: {charged} charged, {failed} failed, {cancelled} orders cancelled, "
-            "{refunded} refunds sent, {held} shops put on hold".format(**stats)
+            "{payouts_sent} seller payouts sent, {refunded} refunds sent, {held} shops put on hold".format(**stats)
         ))
